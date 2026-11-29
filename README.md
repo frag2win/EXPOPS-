@@ -4,7 +4,7 @@
 
 ExperimentOps is an approval-first experimentation governance platform built on **FastAPI**, **React + TypeScript**, **PostgreSQL**, **Google Gemini**, and **Flagsmith**. It turns natural-language experiment ideas into structured, provenance-tracked specifications, validates them deterministically against live Flagsmith state, persists immutable SHA-256-verified plan versions, and gates execution behind explicit human approval.
 
-> **Repository:** <https://github.com/frag2win/EXPOPS/>
+> **Repository:** <https://github.com/frag2win/EXPOPS->
 
 ---
 
