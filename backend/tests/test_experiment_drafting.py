@@ -966,3 +966,104 @@ def test_generated_output_schema_is_closed_and_requires_only_provider_envelope()
     variants = schema["$defs"]["GeneratedVariant"]
     assert variants["additionalProperties"] is False
     assert not variants.get("required", [])
+
+
+def test_to_gemini_json_schema_strips_state_exploding_constraints_but_keeps_structure():
+    from app.agents.experiment_specification import _generation_schema
+    from app.llm.providers.gemini import to_gemini_json_schema
+
+    transport = to_gemini_json_schema(_generation_schema())
+    serialized = json.dumps(transport)
+    for stripped in ("maxLength", "maxItems", "minimum", "maximum", "pattern", "title", "default"):
+        assert f'"{stripped}"' not in serialized
+    assert transport["additionalProperties"] is False
+    assert transport["required"] == ["specification"]
+    role_enum = transport["properties"]["specification"]["properties"]["variants"]["anyOf"][0]["items"]["properties"]["role"]["anyOf"][0]["enum"]
+    assert role_enum == ["control", "treatment"]
+
+
+@pytest.mark.asyncio
+async def test_gemini_too_many_states_schema_error_maps_to_schema_rejected():
+    sdk_error = genai_errors.ClientError(
+        400,
+        {
+            "error": {
+                "status": "INVALID_ARGUMENT",
+                "message": "The specified schema produces a constraint that has too many states for serving.",
+            }
+        },
+    )
+    provider, _ = _provider_for(FakeGeminiClient(error=sdk_error))
+    with pytest.raises(GeminiSchemaRejectedError) as caught:
+        await provider.generate(instructions="private", input_text="private", schema=_SCHEMA)
+    assert caught.value.code == "GEMINI_SCHEMA_REJECTED"
+    assert caught.value.upstream_status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_explicit_feature_id_has_user_provided_provenance_and_cannot_be_overridden_by_gemini():
+    from app.agents.experiment_specification import ExperimentSpecificationAgent
+    from app.domain.experiments.models import BoundedExperimentSpecification
+    from app.integrations.flagsmith.schemas import Environment, EnvironmentInfo, FeatureFlag, FeatureVariantOption, Project
+    from app.services.experiment_planning import ExperimentPlanningService
+
+    class _FeatureAdapter:
+        async def list_projects(self):
+            return [Project(id="56110", name="ExperimentOps Demo")]
+
+        async def list_environments(self, project_id):
+            return [Environment(id="0480abcf-0f93-4b43-87f1-b92a96c8d895", name="Development", project_id=project_id)]
+
+        async def get_environment(self, environment_id):
+            return EnvironmentInfo(id=environment_id, name="Development", project_id="56110")
+
+        async def list_flags(self, environment_id):
+            return [
+                FeatureFlag(
+                    id="309480",
+                    name="expops_m53_sandbox_probe",
+                    type="MULTIVARIATE",
+                    multivariate_options=[
+                        FeatureVariantOption(id="39858", key="Variant_1", value_type="string", value="control", default_allocation="0.0"),
+                    ],
+                )
+            ]
+
+    payload = generated_payload()
+    payload["specification"]["feature_key"] = "wrong_feature"
+    payload["specification"]["feature_id"] = "999999"
+    provider = FakeProvider(output=payload)
+    agent = ExperimentSpecificationAgent(provider, ExperimentPlanningService(_FeatureAdapter()))
+    result = await agent.draft(
+        ExperimentDraftRequest(
+            request="Test expops_m53_sandbox_probe.",
+            provided_specification=BoundedExperimentSpecification(
+                project="56110",
+                environment="0480abcf-0f93-4b43-87f1-b92a96c8d895",
+                feature_key="expops_m53_sandbox_probe",
+                feature_id="309480",
+            ),
+        )
+    )
+    assert result.specification.feature_id == "309480"
+    assert result.specification.feature_key == "expops_m53_sandbox_probe"
+    assert any(
+        p.field_path == "feature_id" and p.source == ProvenanceSource.USER_PROVIDED
+        for p in result.provenance
+    )
+    assert result.planning.plan.resolved_feature is not None
+    assert result.planning.plan.resolved_feature.id == "309480"
+    assert result.planning.plan.summary == "Deterministic planning proposal; external Flagsmith resources remain unmodified."
+
+
+@pytest.mark.asyncio
+async def test_unspecified_feature_id_remains_null_and_gemini_cannot_invent_it():
+    from app.agents.experiment_specification import ExperimentSpecificationAgent
+    from app.services.experiment_planning import ExperimentPlanningService
+
+    payload = generated_payload()
+    payload["specification"]["feature_id"] = "999999"
+    provider = FakeProvider(output=payload)
+    agent = ExperimentSpecificationAgent(provider, ExperimentPlanningService(NoReadFlagsmithAdapter()))
+    result = await agent.draft(ExperimentDraftRequest(request="Draft a generic checkout experiment."))
+    assert result.specification.feature_id is None

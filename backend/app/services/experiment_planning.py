@@ -130,7 +130,7 @@ class ExperimentPlanningService:
                 proposed.append(ProposedStep(step_id="metric:primary", kind="metric", summary=f"Review primary metric '{spec.primary_metric.name or 'unnamed'}'."))
             proposed.append(ProposedStep(step_id="experiment:review", kind="experiment", summary="Review experiment proposal; execution is disabled."))
         plan = ExperimentPlan(
-            summary="Deterministic, non-persistent planning proposal; no Flagsmith resources were modified.",
+            summary="Deterministic planning proposal; external Flagsmith resources remain unmodified.",
             specification=spec, resolved_project=snapshot.project,
             resolved_environment=snapshot.environment, resolved_feature=snapshot.feature,
             proposed_steps=proposed,

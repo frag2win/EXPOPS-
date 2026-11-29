@@ -109,11 +109,32 @@ class GeminiProvider:
             raise normalized_error
 
 
-def to_gemini_json_schema(schema: dict[str, object]) -> dict[str, object]:
-    """Inline local Pydantic refs and translate `const` to supported constraints.
+_STRIPPED_SCHEMA_KEYWORDS = frozenset(
+    {
+        "maxLength",
+        "minLength",
+        "maxItems",
+        "minItems",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "pattern",
+        "format",
+        "multipleOf",
+        "title",
+        "default",
+    }
+)
 
-    This changes only the transport schema. The generated response is still
-    validated against the original strict Pydantic models by the draft agent.
+
+def to_gemini_json_schema(schema: dict[str, object]) -> dict[str, object]:
+    """Inline local Pydantic refs and simplify transport-only schema bounds.
+
+    Strips length, numeric-range, regex, and metadata keywords that trigger
+    Gemini guided-decoding state explosion while preserving structural and
+    enum constraints. The generated response is still validated against the
+    original strict Pydantic models by the draft agent.
     """
     definitions = schema.get("$defs", {})
     if not isinstance(definitions, dict):
@@ -145,7 +166,7 @@ def to_gemini_json_schema(schema: dict[str, object]) -> dict[str, object]:
         result = {
             key: transform(value, stack)
             for key, value in node.items()
-            if key != "$defs"
+            if key != "$defs" and key not in _STRIPPED_SCHEMA_KEYWORDS
         }
         const_present = "const" in result
         const_value = result.pop("const", None)

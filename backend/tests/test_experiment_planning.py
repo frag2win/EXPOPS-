@@ -251,3 +251,11 @@ def test_adapter_rejects_unknown_multivariate_option_shape():
     from app.integrations.flagsmith.exceptions import FlagsmithInvalidResponseError
     with pytest.raises(FlagsmithInvalidResponseError):
         FlagsmithAdapter._feature({"id": 7, "name": "checkout", "multivariate_options": [{"id": 1, "type": "mystery"}]})
+
+
+@pytest.mark.asyncio
+async def test_plan_summary_reflects_unmodified_external_resources():
+    from app.services.experiment_planning import ExperimentPlanningService
+
+    response = await ExperimentPlanningService(_FakeAdapter()).plan(specification())
+    assert response.plan.summary == "Deterministic planning proposal; external Flagsmith resources remain unmodified."
