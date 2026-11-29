@@ -49,6 +49,14 @@ from app.persistence.experiment_decisions import (
     record_plan_decision,
     rejection_revalidation_snapshot,
 )
+from app.persistence.experiment_executions import (
+    ExecutionConflictError,
+    ExecutionIdempotencyConflictError,
+    create_execution_intent,
+    get_execution,
+    transition_execution_state,
+)
+from app.domain.experiments.execution_models import ExecutionStatus
 from app.llm.protocols import GenerationUsage, StructuredGeneration
 from postgres_identity_guard import (
     PostgreSQLTestDatabaseSafetyError,
@@ -1328,5 +1336,351 @@ async def _verify_approved_rollback_after_audit_write_failure(database_url: str)
                 )
                 assert decision_count == 1
                 assert audit_count == 1
+    finally:
+        await runtime.dispose()
+
+
+def test_postgresql_execution_persistence_triggers_and_concurrency(monkeypatch):
+    database_url = _verified_test_database_url()
+    monkeypatch.setenv("DATABASE_URL", database_url)
+    get_settings.cache_clear()
+    backend_root = Path(__file__).resolve().parents[2]
+    migration_config = Config(str(backend_root / "alembic.ini"))
+    migration_config.set_main_option("script_location", str(backend_root / "migrations"))
+    try:
+        command.upgrade(migration_config, "head")
+        run_with_database_event_loop(
+            _verify_postgresql_execution_persistence(database_url),
+        )
+    finally:
+        get_settings.cache_clear()
+
+
+async def _verify_postgresql_execution_persistence(database_url: str):
+    settings = Settings(_env_file=None, database_url=database_url)
+    runtime = create_database_runtime(settings.database_url)
+    principal = _principal(f"integration-exec-owner-{uuid4()}")
+    try:
+        # 1. Create and approve plan version
+        plan_response, report = _build_approvable_plan_and_report(
+            f"PostgreSQL execution persistence {uuid4().hex}",
+        )
+        async with transaction_scope(runtime.session_factory) as session:
+            identity, version = await create_plan(session, principal, plan_response)
+        approval_revalidation = build_revalidation_snapshot(
+            identity.id, version.version, version.content_hash, report,
+        )
+        approved, _ = await record_plan_decision(
+            runtime.session_factory,
+            principal=principal,
+            plan_id=identity.id,
+            plan_version=version.version,
+            content_hash=version.content_hash,
+            decision_type=DecisionType.APPROVED,
+            idempotency_key=f"pg-exec-approve-{uuid4().hex}",
+            revalidation=approval_revalidation,
+        )
+
+        # 2. Verify BEFORE INSERT trigger rejects REJECTED decision & mismatched hash
+        rej_plan, _ = _build_approvable_plan_and_report(f"Rejected exec {uuid4().hex}")
+        async with transaction_scope(runtime.session_factory) as session:
+            rej_id, rej_ver = await create_plan(session, principal, rej_plan)
+        rejected, _ = await record_plan_decision(
+            runtime.session_factory,
+            principal=principal,
+            plan_id=rej_id.id,
+            plan_version=rej_ver.version,
+            content_hash=rej_ver.content_hash,
+            decision_type=DecisionType.REJECTED,
+            idempotency_key=f"pg-exec-reject-{uuid4().hex}",
+            revalidation=rejection_revalidation_snapshot(
+                rej_id.id, rej_ver.version, rej_ver.content_hash,
+            ),
+            rejection_reason="Rejected before execution.",
+        )
+        with pytest.raises(DBAPIError):
+            async with runtime.session_factory() as session:
+                async with session.begin():
+                    await session.execute(
+                        text(
+                            """
+                            INSERT INTO experiment_plan_executions (
+                                id, plan_id, plan_version, decision_id, content_hash,
+                                principal_subject, idempotency_key, request_hash,
+                                status, step_results_json, created_at
+                            ) VALUES (
+                                :id, :plan_id, :plan_version, :decision_id, :content_hash,
+                                :principal, :idempotency_key, :request_hash,
+                                'PENDING', '[]'::jsonb, now()
+                            )
+                            """
+                        ),
+                        {
+                            "id": uuid4(),
+                            "plan_id": rej_id.id,
+                            "plan_version": rej_ver.version,
+                            "decision_id": rejected.id,
+                            "content_hash": rej_ver.content_hash,
+                            "principal": principal.subject,
+                            "idempotency_key": f"raw-rej-{uuid4().hex}",
+                            "request_hash": "a" * 64,
+                        },
+                    )
+
+        # 3. Missing audit event prevents transaction commit
+        with pytest.raises(DBAPIError):
+            async with runtime.session_factory() as session:
+                async with session.begin():
+                    await session.execute(
+                        text(
+                            """
+                            INSERT INTO experiment_plan_executions (
+                                id, plan_id, plan_version, decision_id, content_hash,
+                                principal_subject, idempotency_key, request_hash,
+                                status, step_results_json, created_at
+                            ) VALUES (
+                                :id, :plan_id, :plan_version, :decision_id, :content_hash,
+                                :principal, :idempotency_key, :request_hash,
+                                'PENDING', '[]'::jsonb, now()
+                            )
+                            """
+                        ),
+                        {
+                            "id": uuid4(),
+                            "plan_id": identity.id,
+                            "plan_version": version.version,
+                            "decision_id": approved.id,
+                            "content_hash": version.content_hash,
+                            "principal": principal.subject,
+                            "idempotency_key": f"missing-audit-{uuid4().hex}",
+                            "request_hash": "b" * 64,
+                        },
+                    )
+
+        # 4. Audit insertion failure rolls back execution creation AND state transition
+        suffix = uuid4().hex
+        fn_name = f"test_fail_exec_audit_{suffix}"
+        trg_name = f"test_fail_exec_audit_{suffix}"
+        async with runtime.engine.begin() as connection:
+            await connection.execute(text(
+                f"""
+                CREATE FUNCTION {fn_name}()
+                RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    RAISE EXCEPTION 'injected execution audit failure';
+                END;
+                $$;
+                """
+            ))
+            await connection.execute(text(
+                f"""
+                CREATE TRIGGER {trg_name}
+                BEFORE INSERT ON experiment_plan_execution_audit
+                FOR EACH ROW EXECUTE FUNCTION {fn_name}();
+                """
+            ))
+        try:
+            with pytest.raises(DBAPIError):
+                await create_execution_intent(
+                    runtime.session_factory,
+                    principal=principal,
+                    plan_id=identity.id,
+                    plan_version=version.version,
+                    decision_id=approved.id,
+                    content_hash=version.content_hash,
+                    idempotency_key=f"pg-exec-create-fail-{suffix}",
+                )
+        finally:
+            async with runtime.engine.begin() as connection:
+                await connection.execute(text(
+                    f"DROP TRIGGER IF EXISTS {trg_name} ON experiment_plan_execution_audit"
+                ))
+                await connection.execute(text(f"DROP FUNCTION IF EXISTS {fn_name}()"))
+
+        async with runtime.session_factory() as session:
+            async with session.begin():
+                assert await session.scalar(
+                    text("SELECT count(*) FROM experiment_plan_executions WHERE plan_id = :id"),
+                    {"id": identity.id},
+                ) == 0
+
+        # 5. Create execution intent, verify replay & idempotency conflict
+        created, was_idempotent = await create_execution_intent(
+            runtime.session_factory,
+            principal=principal,
+            plan_id=identity.id,
+            plan_version=version.version,
+            decision_id=approved.id,
+            content_hash=version.content_hash,
+            idempotency_key=f"pg-exec-1-{suffix}",
+        )
+        assert was_idempotent is False
+        assert created.status == ExecutionStatus.PENDING
+
+        replay, was_idempotent = await create_execution_intent(
+            runtime.session_factory,
+            principal=principal,
+            plan_id=identity.id,
+            plan_version=version.version,
+            decision_id=approved.id,
+            content_hash=version.content_hash,
+            idempotency_key=f"pg-exec-1-{suffix}",
+        )
+        assert was_idempotent is True and replay.id == created.id
+
+        with pytest.raises(ExecutionIdempotencyConflictError):
+            await create_execution_intent(
+                runtime.session_factory,
+                principal=principal,
+                plan_id=identity.id,
+                plan_version=version.version,
+                decision_id=approved.id,
+                content_hash="c" * 64,
+                idempotency_key=f"pg-exec-1-{suffix}",
+            )
+
+        # 6. Identity column immutability while PENDING
+        with pytest.raises(DBAPIError):
+            async with runtime.session_factory() as session:
+                async with session.begin():
+                    await session.execute(
+                        text("UPDATE experiment_plan_executions SET content_hash = :v WHERE id = :id"),
+                        {"v": "d" * 64, "id": created.id},
+                    )
+
+        # 7. Audit insertion failure rolls back state transition (PENDING stays PENDING)
+        async with runtime.engine.begin() as connection:
+            await connection.execute(text(
+                f"""
+                CREATE FUNCTION {fn_name}()
+                RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    RAISE EXCEPTION 'injected transition audit failure';
+                END;
+                $$;
+                """
+            ))
+            await connection.execute(text(
+                f"""
+                CREATE TRIGGER {trg_name}
+                BEFORE INSERT ON experiment_plan_execution_audit
+                FOR EACH ROW EXECUTE FUNCTION {fn_name}();
+                """
+            ))
+        try:
+            with pytest.raises(DBAPIError):
+                await transition_execution_state(
+                    runtime.session_factory,
+                    principal=principal,
+                    execution_id=created.id,
+                    to_status=ExecutionStatus.IN_PROGRESS,
+                )
+        finally:
+            async with runtime.engine.begin() as connection:
+                await connection.execute(text(
+                    f"DROP TRIGGER IF EXISTS {trg_name} ON experiment_plan_execution_audit"
+                ))
+                await connection.execute(text(f"DROP FUNCTION IF EXISTS {fn_name}()"))
+
+        async with runtime.session_factory() as session:
+            async with session.begin():
+                current_exec = await get_execution(session, identity.id, created.id, principal)
+                assert current_exec is not None
+                assert current_exec.status == ExecutionStatus.PENDING
+                assert len(current_exec.audit_trail) == 1
+
+        # 8. Valid transitions: PENDING -> IN_PROGRESS -> SUCCEEDED & terminal immutability
+        started = await transition_execution_state(
+            runtime.session_factory,
+            principal=principal,
+            execution_id=created.id,
+            to_status=ExecutionStatus.IN_PROGRESS,
+        )
+        assert started.status == ExecutionStatus.IN_PROGRESS
+
+        # Interrupted IN_PROGRESS blocks a second execution
+        with pytest.raises(ExecutionConflictError):
+            await create_execution_intent(
+                runtime.session_factory,
+                principal=principal,
+                plan_id=identity.id,
+                plan_version=version.version,
+                decision_id=approved.id,
+                content_hash=version.content_hash,
+                idempotency_key=f"pg-exec-blocked-{suffix}",
+            )
+
+        succeeded = await transition_execution_state(
+            runtime.session_factory,
+            principal=principal,
+            execution_id=created.id,
+            to_status=ExecutionStatus.SUCCEEDED,
+            step_results=[{"step": "create_option", "verified": True}],
+        )
+        assert succeeded.status == ExecutionStatus.SUCCEEDED
+        assert len(succeeded.audit_trail) == 3
+
+        # Terminal immutability & DELETE rejection & audit immutability
+        for stmt, params in (
+            ("UPDATE experiment_plan_executions SET status = 'FAILED' WHERE id = :id", {"id": created.id}),
+            ("DELETE FROM experiment_plan_executions WHERE id = :id", {"id": created.id}),
+            ("UPDATE experiment_plan_execution_audit SET to_status = 'FAILED' WHERE execution_id = :id", {"id": created.id}),
+            ("DELETE FROM experiment_plan_execution_audit WHERE execution_id = :id", {"id": created.id}),
+        ):
+            with pytest.raises(DBAPIError):
+                async with runtime.session_factory() as session:
+                    async with session.begin():
+                        await session.execute(text(stmt), params)
+
+        # 9. Concurrent execution creation race (distinct idempotency keys)
+        race_plan, race_report = _build_approvable_plan_and_report(f"PG exec race {uuid4().hex}")
+        async with transaction_scope(runtime.session_factory) as session:
+            race_id, race_ver = await create_plan(session, principal, race_plan)
+        race_approved, _ = await record_plan_decision(
+            runtime.session_factory,
+            principal=principal,
+            plan_id=race_id.id,
+            plan_version=race_ver.version,
+            content_hash=race_ver.content_hash,
+            decision_type=DecisionType.APPROVED,
+            idempotency_key=f"pg-race-exec-app-{uuid4().hex}",
+            revalidation=build_revalidation_snapshot(
+                race_id.id, race_ver.version, race_ver.content_hash, race_report,
+            ),
+        )
+        barrier = asyncio.Barrier(2)
+
+        async def _race_exec(tag: str):
+            await asyncio.wait_for(barrier.wait(), timeout=5.0)
+            try:
+                saved, _ = await create_execution_intent(
+                    runtime.session_factory,
+                    principal=principal,
+                    plan_id=race_id.id,
+                    plan_version=race_ver.version,
+                    decision_id=race_approved.id,
+                    content_hash=race_ver.content_hash,
+                    idempotency_key=f"pg-race-exec-{tag}-{uuid4().hex}",
+                )
+                return ("winner", saved)
+            except ExecutionConflictError as exc:
+                return ("conflict", exc)
+
+        race_results = await asyncio.wait_for(
+            asyncio.gather(_race_exec("a"), _race_exec("b")),
+            timeout=15.0,
+        )
+        assert sum(1 for r in race_results if r[0] == "winner") == 1
+        assert sum(1 for r in race_results if r[0] == "conflict") == 1
+        async with runtime.session_factory() as session:
+            async with session.begin():
+                assert await session.scalar(
+                    text("SELECT count(*) FROM experiment_plan_executions WHERE plan_id = :id"),
+                    {"id": race_id.id},
+                ) == 1
+                assert await session.scalar(
+                    text("SELECT count(*) FROM experiment_plan_execution_audit WHERE plan_id = :id"),
+                    {"id": race_id.id},
+                ) == 1
     finally:
         await runtime.dispose()
