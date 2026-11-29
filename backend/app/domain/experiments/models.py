@@ -2,12 +2,49 @@
 
 from decimal import Decimal
 from enum import StrEnum
-from typing import Literal
+import math
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictFloat, StrictInt, StrictStr
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    StrictFloat,
+    StrictInt,
+    StrictStr,
+    field_validator,
+    model_validator,
+)
 
 
+MAX_VARIANT_COUNT = 20
+MAX_METRIC_COUNT = 20
+MAX_EVENT_COUNT = 20
+MAX_EXPERIMENT_NAME_LENGTH = 200
+MAX_HYPOTHESIS_LENGTH = 2_000
+MAX_DESCRIPTION_LENGTH = 4_000
+MAX_IDENTIFIER_LENGTH = 255
+MAX_METRIC_NAME_LENGTH = 200
+MAX_EVENT_NAME_LENGTH = 255
+MAX_NESTED_TEXT_LENGTH = 1_000
+MAX_INSTRUMENTATION_EVIDENCE_LENGTH = 4_000
+MAX_ALLOCATION_DIGITS = 32
+MAX_ALLOCATION_DECIMAL_PLACES = 24
+MAX_VARIANT_INTEGER_DIGITS = 15
+MAX_VARIANT_INTEGER_MAGNITUDE = 10**MAX_VARIANT_INTEGER_DIGITS - 1
+JsonString = StrictStr
 JsonScalar = StrictBool | StrictInt | StrictFloat | StrictStr
+BoundedJsonInteger = Annotated[
+    StrictInt,
+    Field(
+        ge=-MAX_VARIANT_INTEGER_MAGNITUDE,
+        le=MAX_VARIANT_INTEGER_MAGNITUDE,
+    ),
+]
+BoundedJsonString = Annotated[StrictStr, Field(max_length=MAX_NESTED_TEXT_LENGTH)]
+FiniteStrictFloat = Annotated[StrictFloat, Field(allow_inf_nan=False)]
+BoundedJsonScalar = StrictBool | BoundedJsonInteger | FiniteStrictFloat | BoundedJsonString
 
 
 class DomainModel(BaseModel):
@@ -89,7 +126,124 @@ class ExperimentSpecification(DomainModel):
     variants: list[VariantSpecification] | None = None
     primary_metric: MetricSpecification | None = None
     secondary_metrics: list[MetricSpecification] = Field(default_factory=list)
-    instrumentation: InstrumentationSpecification = Field(default_factory=InstrumentationSpecification)
+    instrumentation: InstrumentationSpecification = Field(
+        default_factory=InstrumentationSpecification
+    )
+
+
+class BoundedMetricSpecification(MetricSpecification):
+    """Metric fields accepted from new callers, with explicit resource limits."""
+
+    name: StrictStr | None = Field(default=None, max_length=MAX_METRIC_NAME_LENGTH)
+    event_name: StrictStr | None = Field(default=None, max_length=MAX_EVENT_NAME_LENGTH)
+    aggregation: StrictStr | None = Field(default=None, max_length=64)
+    direction: StrictStr | None = Field(default=None, max_length=32)
+
+
+class BoundedVariantSpecification(VariantSpecification):
+    """Variant fields accepted from new callers, with explicit resource limits."""
+
+    key: StrictStr | None = Field(default=None, max_length=MAX_IDENTIFIER_LENGTH)
+    value: BoundedJsonScalar | None = None
+    allocation: Decimal | None = Field(
+        default=None,
+        max_digits=MAX_ALLOCATION_DIGITS,
+        decimal_places=MAX_ALLOCATION_DECIMAL_PLACES,
+    )
+
+    @field_validator("value", mode="before")
+    @classmethod
+    def integer_value_must_fit_magnitude_bound(cls, value: object) -> object:
+        if type(value) is int and abs(value) > MAX_VARIANT_INTEGER_MAGNITUDE:
+            raise ValueError(
+                f"integer variant values may contain at most {MAX_VARIANT_INTEGER_DIGITS} digits"
+            )
+        return value
+
+
+class BoundedInstrumentationSpecification(InstrumentationSpecification):
+    """Instrumentation fields accepted from new callers, with explicit limits."""
+
+    sdk_evidence: StrictStr | None = Field(
+        default=None,
+        max_length=MAX_INSTRUMENTATION_EVIDENCE_LENGTH,
+    )
+    exposure_identity_strategy: StrictStr | None = Field(
+        default=None,
+        max_length=MAX_NESTED_TEXT_LENGTH,
+    )
+    conversion_identity_strategy: StrictStr | None = Field(
+        default=None,
+        max_length=MAX_NESTED_TEXT_LENGTH,
+    )
+    exposure_event_requirement: StrictStr | None = Field(
+        default=None,
+        max_length=MAX_EVENT_NAME_LENGTH,
+    )
+    conversion_event_name: StrictStr | None = Field(
+        default=None,
+        max_length=MAX_EVENT_NAME_LENGTH,
+    )
+
+
+class BoundedExperimentSpecification(ExperimentSpecification):
+    """Resource-bounded input model; persisted snapshots use the base model."""
+
+    name: StrictStr | None = Field(default=None, max_length=MAX_EXPERIMENT_NAME_LENGTH)
+    description: StrictStr | None = Field(default=None, max_length=MAX_DESCRIPTION_LENGTH)
+    hypothesis: StrictStr | None = Field(default=None, max_length=MAX_HYPOTHESIS_LENGTH)
+    project: StrictStr | None = Field(default=None, max_length=MAX_IDENTIFIER_LENGTH)
+    environment: StrictStr | None = Field(default=None, max_length=MAX_IDENTIFIER_LENGTH)
+    feature_key: StrictStr | None = Field(default=None, max_length=MAX_IDENTIFIER_LENGTH)
+    feature_id: StrictStr | None = Field(default=None, max_length=MAX_IDENTIFIER_LENGTH)
+    variants: list[BoundedVariantSpecification] | None = Field(
+        default=None,
+        max_length=MAX_VARIANT_COUNT,
+    )
+    primary_metric: BoundedMetricSpecification | None = None
+    secondary_metrics: list[BoundedMetricSpecification] = Field(
+        default_factory=list,
+        max_length=MAX_METRIC_COUNT,
+    )
+    instrumentation: BoundedInstrumentationSpecification = Field(
+        default_factory=BoundedInstrumentationSpecification,
+    )
+
+    @model_validator(mode="after")
+    def total_metric_and_event_counts_must_be_bounded(self):
+        metric_count = len(self.secondary_metrics) + int(self.primary_metric is not None)
+        if metric_count > MAX_METRIC_COUNT:
+            raise ValueError(f"an experiment may contain at most {MAX_METRIC_COUNT} metrics")
+        metrics = ([self.primary_metric] if self.primary_metric is not None else []) + self.secondary_metrics
+        event_count = sum(metric.event_name is not None for metric in metrics)
+        event_count += int(self.instrumentation.exposure_event_requirement is not None)
+        event_count += int(self.instrumentation.conversion_event_name is not None)
+        if event_count > MAX_EVENT_COUNT:
+            raise ValueError(f"an experiment may contain at most {MAX_EVENT_COUNT} event references")
+        for variant in self.variants or []:
+            if (
+                type(variant.value) is int
+                and abs(variant.value) > MAX_VARIANT_INTEGER_MAGNITUDE
+            ):
+                raise ValueError(
+                    f"integer variant values may contain at most {MAX_VARIANT_INTEGER_DIGITS} digits"
+                )
+            if isinstance(variant.value, float) and not math.isfinite(variant.value):
+                raise ValueError("floating-point variant values must be finite")
+            allocation = variant.allocation
+            if allocation is not None:
+                if not allocation.is_finite():
+                    raise ValueError("variant allocation must be finite")
+                parts = allocation.as_tuple()
+                integer_digits = len(parts.digits) + parts.exponent
+                if (
+                    len(parts.digits) > MAX_ALLOCATION_DIGITS
+                    or parts.exponent < -MAX_ALLOCATION_DECIMAL_PLACES
+                    or parts.exponent > MAX_ALLOCATION_DIGITS
+                    or integer_digits > MAX_ALLOCATION_DIGITS
+                ):
+                    raise ValueError("variant allocation exceeds the permitted precision")
+        return self
 
 
 class ResolvedProject(DomainModel):

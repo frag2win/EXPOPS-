@@ -296,8 +296,8 @@ def _parse_generated(output_json: str) -> GeneratedDraftContent:
 
 
 def _validate_model_output(value: object):
-    from app.domain.experiments.models import ExperimentSpecification
-    return ExperimentSpecification.model_validate(value)
+    from app.domain.experiments.models import BoundedExperimentSpecification
+    return BoundedExperimentSpecification.model_validate(value)
 
 
 def _provider_specification_to_domain(value) -> dict[str, object]:

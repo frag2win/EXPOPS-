@@ -49,6 +49,7 @@ def _report(
     *,
     readiness: PlanReadiness = PlanReadiness.READY_FOR_REVIEW,
     warehouse: ReadinessStatus = ReadinessStatus.AVAILABLE,
+    specification: ExperimentSpecification | dict | None = None,
 ) -> ValidationReport:
     prerequisites = [
         ExternalPrerequisite(
@@ -70,7 +71,9 @@ def _report(
     return ValidationReport(
         overall_status=readiness,
         summary="Deterministic revalidation result.",
-        specification=ExperimentSpecification.model_validate(SPECIFICATION),
+        specification=ExperimentSpecification.model_validate(
+            specification or SPECIFICATION,
+        ),
         external_prerequisites=prerequisites,
     )
 
@@ -180,6 +183,63 @@ async def test_approval_revalidates_stored_version_before_atomic_record(monkeypa
     assert calls["principal"].subject == OWNER
     assert calls["content_hash"] == CONTENT_HASH
     assert calls["revalidation"].outcome == RevalidationOutcome.PASSED
+
+
+@pytest.mark.asyncio
+async def test_approval_revalidates_historical_spec_exceeding_new_input_limits(monkeypatch):
+    app = _app(monkeypatch)
+    historical_specification = {
+        **SPECIFICATION,
+        "variants": [
+            {"key": f"legacy-{index}"}
+            for index in range(21)
+        ],
+    }
+    identity = SimpleNamespace(current_version=VERSION)
+    version = SimpleNamespace(
+        specification_json=historical_specification,
+        content_hash=CONTENT_HASH,
+    )
+    recorded = {}
+
+    async def get_owned(*_args):
+        return identity, version
+
+    async def no_existing(*_args):
+        return None
+
+    class PlanningService:
+        def __init__(self, _adapter):
+            pass
+
+        async def plan(self, specification):
+            assert len(specification.variants) == 21
+            return SimpleNamespace(
+                validation=_report(specification=specification.model_dump(mode="json")),
+            )
+
+    async def record(_factory, **kwargs):
+        recorded.update(kwargs)
+        return _decision_response(DecisionType.APPROVED), False
+
+    monkeypatch.setattr(experiment_routes, "get_owned_plan_version", get_owned)
+    monkeypatch.setattr(experiment_routes, "get_idempotent_decision", no_existing)
+    monkeypatch.setattr(experiment_routes, "record_plan_decision", record)
+    monkeypatch.setattr(experiment_routes, "ExperimentPlanningService", PlanningService)
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://experimentops.test",
+    ) as client:
+        response = await client.post(
+            f"/api/v1/experiments/plans/{PLAN_ID}/versions/{VERSION}/approve",
+            json={},
+            headers={"Idempotency-Key": "approve-legacy"},
+        )
+
+    assert response.status_code == 201, response.text
+    assert recorded["revalidation"].outcome == RevalidationOutcome.PASSED
+    assert recorded["content_hash"] == CONTENT_HASH
 
 
 @pytest.mark.asyncio

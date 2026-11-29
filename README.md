@@ -165,6 +165,14 @@ immutable approval/rejection records and audit rows for exact plan versions.
 No route executes an experiment or modifies Flagsmith resources.
 Migrated ownerless legacy records retain a reserved local marker and remain
 visible to the active configured local principal after principal changes.
+
+`LOCAL_OWNER_SUBJECT` is a server-side actor label, not caller authentication.
+The supported local deployment binds only to a loopback interface; the Windows
+launcher rejects non-loopback `--host` values, and the Linux/macOS command below
+binds explicitly to `127.0.0.1`. Do not expose the backend directly on a LAN or
+the public internet. For remote access, keep the backend loopback-bound and put
+an authenticated reverse proxy in front of it. Verify the proxy authenticates
+every route and that clients cannot connect directly to the backend port.
 M4.3 adds a paginated, read-only plan list, current-plan review, and paginated
 version history. List summaries are selected from each paginated current row;
 their hashes are verified without loading historical snapshots. Current-plan,
@@ -243,7 +251,7 @@ the Windows Selector loop does not support asyncio subprocesses. On Linux or
 macOS, use Uvicorn's standard loop and development reload:
 
 ```bash
-python -m uvicorn app.main:app --reload --app-dir backend
+python -m uvicorn app.main:app --host 127.0.0.1 --reload --app-dir backend
 ```
 
 Open `http://127.0.0.1:8000/docs` for the generated API docs. Available

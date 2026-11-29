@@ -15,10 +15,48 @@ def test_url_trailing_slash_is_normalized():
     assert Settings(_env_file=None, flagsmith_api_url="https://flags.example/").flagsmith_api_url == "https://flags.example"
 
 
-@pytest.mark.parametrize("url", ["http://flags.example", "file:///tmp/flags", "not-a-url"])
-def test_non_tls_non_local_urls_are_rejected(url):
-    with pytest.raises(ValidationError):
+@pytest.mark.parametrize("url", [
+    "http://localhost.attacker.invalid",
+    "http://localhost.evil.com",
+    "http://127.0.0.1.attacker.invalid",
+    "http://attacker.invalid",
+    "http://flags.example",
+    "http://user:secret@localhost",
+    "https://user:secret@valid.example.com",
+    "https://valid.example.com:invalid",
+    "https://valid.example.com:65536",
+    "https://valid.example.com:0",
+    "https://valid.example.com:",
+    "ftp://valid.example.com",
+    "file:///tmp/flags",
+    "not-a-url",
+    "https://",
+    "https://[::1",
+])
+def test_unsafe_or_malformed_flagsmith_urls_are_rejected_without_echoing(url):
+    with pytest.raises(ValidationError) as error:
         Settings(_env_file=None, flagsmith_api_url=url)
+    assert url not in error.value.errors()[0]["msg"]
+
+
+@pytest.mark.parametrize("url", [
+    "http://localhost",
+    "http://127.0.0.1",
+    "http://127.0.0.2",
+    "http://[::1]",
+    "https://valid.example.com",
+])
+def test_valid_flagsmith_origins_are_accepted(url):
+    assert Settings(_env_file=None, flagsmith_api_url=url).flagsmith_api_url == url
+
+
+def test_invalid_flagsmith_url_does_not_expose_embedded_credentials():
+    with pytest.raises(ValidationError) as error:
+        Settings(
+            _env_file=None,
+            flagsmith_api_url="https://user:unit-test-secret@valid.example.com",
+        )
+    assert "unit-test-secret" not in str(error.value)
 
 
 def test_timeout_bounds_are_validated():

@@ -1,5 +1,7 @@
 """Environment-backed application configuration."""
 
+import ipaddress
+import re
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -8,6 +10,28 @@ from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.domain.identity import normalize_principal_subject
+
+
+def _is_valid_hostname(hostname: str) -> bool:
+    try:
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        pass
+
+    try:
+        ascii_hostname = hostname.encode("idna").decode("ascii")
+    except UnicodeError:
+        return False
+    if ascii_hostname.endswith("."):
+        ascii_hostname = ascii_hostname[:-1]
+    if not ascii_hostname or len(ascii_hostname) > 253:
+        return False
+    return all(
+        1 <= len(label) <= 63
+        and re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?", label)
+        for label in ascii_hostname.split(".")
+    )
 
 
 class Settings(BaseSettings):
@@ -63,10 +87,39 @@ class Settings(BaseSettings):
     @field_validator("flagsmith_api_url")
     @classmethod
     def validate_api_url(cls, value: str) -> str:
-        value = value.rstrip("/")
-        if not value.startswith(("https://", "http://localhost", "http://127.0.0.1")):
-            raise ValueError("FLAGSMITH_API_URL must use HTTPS (HTTP is allowed only for localhost)")
-        return value
+        value = value.strip()
+        try:
+            if not value or any(ord(char) <= 32 or ord(char) == 127 for char in value):
+                raise ValueError
+            parsed = urlsplit(value)
+            hostname = parsed.hostname
+            port = parsed.port
+            if (
+                parsed.scheme not in {"https", "http"}
+                or not parsed.netloc
+                or not hostname
+                or "@" in parsed.netloc
+                or parsed.netloc.endswith(":")
+                or parsed.query
+                or parsed.fragment
+                or "?" in value
+                or "#" in value
+                or not _is_valid_hostname(hostname)
+                or (port is not None and not 1 <= port <= 65535)
+            ):
+                raise ValueError
+            if parsed.scheme == "http":
+                try:
+                    loopback = ipaddress.ip_address(hostname).is_loopback
+                except ValueError:
+                    loopback = hostname.casefold() == "localhost"
+                if not loopback:
+                    raise ValueError
+        except ValueError:
+            raise ValueError(
+                "FLAGSMITH_API_URL must be HTTPS, or HTTP to an exact loopback host, with no credentials or invalid port."
+            ) from None
+        return value.rstrip("/")
 
     @field_validator("local_owner_subject", mode="before")
     @classmethod

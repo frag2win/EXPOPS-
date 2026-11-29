@@ -1,5 +1,7 @@
 """Mocked Flagsmith adapter, API, and security contract tests."""
 
+import asyncio
+import gzip
 import logging
 import json
 from pathlib import Path
@@ -11,6 +13,7 @@ from fastapi.testclient import TestClient
 from app.core.config import Settings
 from app.integrations.flagsmith.adapter import FlagsmithAdapter
 from app.integrations.flagsmith.client import FlagsmithClient
+from app.integrations.flagsmith import client as flagsmith_client_module
 from app.integrations.flagsmith.exceptions import (
     FlagsmithAuthenticationError,
     FlagsmithInvalidResponseError,
@@ -25,6 +28,360 @@ from app.main import create_app
 def make_adapter(handler, api_key="unit-test-secret"):
     transport = httpx.MockTransport(handler)
     return FlagsmithAdapter(FlagsmithClient("https://api.flagsmith.com", api_key, 0.5, transport))
+
+
+class _ChunkedResponseStream(httpx.AsyncByteStream):
+    def __init__(self, chunks):
+        self.chunks = chunks
+        self.yielded_chunks = 0
+
+    async def __aiter__(self):
+        for chunk in self.chunks:
+            self.yielded_chunks += 1
+            yield chunk
+
+    async def aclose(self):
+        return None
+
+
+@pytest.mark.asyncio
+async def test_cross_host_redirect_does_not_forward_authorization_header():
+    calls = []
+
+    def redirect_to_untrusted_host(request: httpx.Request) -> httpx.Response:
+        calls.append((request.url.host, "Authorization" in request.headers))
+        return httpx.Response(
+            302,
+            headers={"Location": "https://attacker.invalid/collect"},
+        )
+
+    client = FlagsmithClient(
+        "https://api.flagsmith.com",
+        "unit-test-secret",
+        transport=httpx.MockTransport(redirect_to_untrusted_host),
+    )
+
+    with pytest.raises(FlagsmithInvalidResponseError):
+        await client.get_json("/api/v1/projects/")
+
+    assert calls == [("api.flagsmith.com", True)]
+
+
+@pytest.mark.asyncio
+async def test_get_all_preserves_normal_same_origin_pagination():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url)
+        if request.url.query == b"":
+            return httpx.Response(
+                200,
+                json={
+                    "results": [{"id": 1}],
+                    "next": "https://API.FLAGSMITH.COM/api/v1/projects/?page=2",
+                },
+            )
+        return httpx.Response(200, json={"results": [{"id": 2}], "next": None})
+
+    client = FlagsmithClient(
+        "https://api.flagsmith.com",
+        "pagination-test-secret",
+        transport=httpx.MockTransport(handler),
+    )
+
+    assert await client.get_all("/api/v1/projects/") == [{"id": 1}, {"id": 2}]
+    assert len(calls) == 2
+    assert calls[1].query == b"page=2"
+
+
+@pytest.mark.asyncio
+async def test_get_all_rejects_cross_origin_links_without_leaking_api_key():
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.host)
+        return httpx.Response(
+            200,
+            json={
+                "results": [{"id": 1}],
+                "next": "https://attacker.invalid/api/v1/projects/?page=2",
+            },
+        )
+
+    client = FlagsmithClient(
+        "https://api.flagsmith.com",
+        "pagination-test-secret",
+        transport=httpx.MockTransport(handler),
+    )
+
+    with pytest.raises(FlagsmithInvalidResponseError) as error:
+        await client.get_all("/api/v1/projects/")
+
+    assert calls == ["api.flagsmith.com"]
+    assert "pagination-test-secret" not in str(error.value)
+    assert "attacker.invalid" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "next_link",
+    [
+        "/api/v1/../admin",
+        "/api/v1/%2e%2e/admin",
+        "/api/v1/%252e%252e/admin",
+        "/api/v1/%25252e%25252e/admin",
+        "/api/v1/%2f..%2fadmin",
+        "/api/v1/%5c..%5cadmin",
+        "/api/v1/%252f..%255cadmin",
+        "/api/v1/%2",
+    ],
+)
+@pytest.mark.asyncio
+async def test_get_all_rejects_ambiguous_or_traversal_paths(next_link):
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={"results": [], "next": next_link},
+        )
+
+    client = FlagsmithClient(
+        "https://api.flagsmith.com",
+        "pagination-test-secret",
+        transport=httpx.MockTransport(handler),
+    )
+
+    with pytest.raises(FlagsmithInvalidResponseError) as error:
+        await client.get_all("/api/v1/projects/")
+
+    assert len(requests) == 1
+    assert "pagination-test-secret" not in str(error.value)
+    assert "admin" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "next_links",
+    [
+        ["/api/v1/projects/?page=2", "/api/v1/projects/?page=2"],
+        ["/api/v1/projects/?page=2", "/api/v1/projects/"],
+    ],
+)
+@pytest.mark.asyncio
+async def test_get_all_detects_repeated_links_and_pagination_cycles(next_links):
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url)
+        next_link = next_links[len(calls) - 1]
+        return httpx.Response(
+            200,
+            json={"results": [{"page": len(calls)}], "next": next_link},
+        )
+
+    client = FlagsmithClient(
+        "https://api.flagsmith.com",
+        "pagination-test-secret",
+        transport=httpx.MockTransport(handler),
+    )
+
+    with pytest.raises(FlagsmithInvalidResponseError, match="cycle") as error:
+        await client.get_all("/api/v1/projects/")
+
+    assert len(calls) == 2
+    assert "pagination-test-secret" not in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_get_all_enforces_maximum_page_count(monkeypatch):
+    monkeypatch.setattr(flagsmith_client_module, "MAX_PAGINATION_PAGES", 2)
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url)
+        return httpx.Response(
+            200,
+            json={
+                "results": [{"page": len(calls)}],
+                "next": f"/api/v1/projects/?page={len(calls) + 1}",
+            },
+        )
+
+    client = FlagsmithClient(
+        "https://api.flagsmith.com",
+        "pagination-test-secret",
+        transport=httpx.MockTransport(handler),
+    )
+
+    with pytest.raises(FlagsmithInvalidResponseError, match="page limit") as error:
+        await client.get_all("/api/v1/projects/")
+
+    assert len(calls) == 2
+    assert "pagination-test-secret" not in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_get_all_enforces_maximum_accumulated_results(monkeypatch):
+    monkeypatch.setattr(flagsmith_client_module, "MAX_PAGINATION_RESULTS", 3)
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url)
+        if len(calls) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "results": [{"id": 1}, {"id": 2}],
+                    "next": "/api/v1/projects/?page=2",
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"results": [{"id": 3}, {"id": 4}], "next": None},
+        )
+
+    client = FlagsmithClient(
+        "https://api.flagsmith.com",
+        "pagination-test-secret",
+        transport=httpx.MockTransport(handler),
+    )
+
+    with pytest.raises(FlagsmithInvalidResponseError, match="result limit") as error:
+        await client.get_all("/api/v1/projects/")
+
+    assert len(calls) == 2
+    assert "pagination-test-secret" not in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_get_all_enforces_overall_pagination_time_budget(monkeypatch):
+    monkeypatch.setattr(
+        flagsmith_client_module,
+        "MAX_PAGINATION_DURATION_SECONDS",
+        0.01,
+    )
+    client = FlagsmithClient("https://api.flagsmith.com", "pagination-test-secret")
+
+    async def slow_page(_path, **_kwargs):
+        await asyncio.sleep(0.1)
+        return {"results": [], "next": None}
+
+    monkeypatch.setattr(client, "get_json", slow_page)
+
+    with pytest.raises(FlagsmithUnavailableError, match="time budget") as error:
+        await client.get_all("/api/v1/projects/")
+
+    assert "pagination-test-secret" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        {"Content-Length": "1"},
+        {"Content-Length": "not-a-number"},
+    ],
+)
+@pytest.mark.asyncio
+async def test_get_all_stops_streaming_oversized_page_before_json_parsing(
+    monkeypatch, headers
+):
+    monkeypatch.setattr(flagsmith_client_module, "MAX_PAGINATION_RESPONSE_BYTES", 32)
+    stream = _ChunkedResponseStream(
+        [b"x" * 20, b"secret-response-body" * 2, b"unread"],
+    )
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, headers=headers, stream=stream)
+
+    client = FlagsmithClient(
+        "https://api.flagsmith.com",
+        "pagination-test-secret",
+        transport=httpx.MockTransport(handler),
+    )
+
+    with pytest.raises(FlagsmithInvalidResponseError) as error:
+        await client.get_all("/api/v1/projects/")
+
+    assert len(requests) == 1
+    assert stream.yielded_chunks == 2
+    assert "pagination-test-secret" not in str(error.value)
+    assert "secret-response-body" not in str(error.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra_bytes", [0, 1])
+async def test_get_all_response_byte_limit_boundary(monkeypatch, extra_bytes):
+    limit = 32
+    monkeypatch.setattr(flagsmith_client_module, "MAX_PAGINATION_RESPONSE_BYTES", limit)
+    prefix = b'{"results":[],"next":null}'
+    body = prefix + b" " * (limit - len(prefix) + extra_bytes)
+    stream = _ChunkedResponseStream([body[:16], body[16:]])
+    client = FlagsmithClient(
+        "https://api.flagsmith.com",
+        "pagination-test-secret",
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(200, stream=stream),
+        ),
+    )
+
+    if extra_bytes:
+        with pytest.raises(FlagsmithInvalidResponseError, match="byte limit"):
+            await client.get_all("/api/v1/projects/")
+    else:
+        assert await client.get_all("/api/v1/projects/") == []
+
+
+@pytest.mark.asyncio
+async def test_paginated_reads_reject_compressed_responses_before_decoding():
+    expanded_body = (
+        b'{"results":[{"secret":"secret-response-body"}],"next":null}'
+        + b" " * (1024 * 1024)
+    )
+    stream = _ChunkedResponseStream([gzip.compress(expanded_body)])
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            headers={"Content-Encoding": "gzip"},
+            stream=stream,
+        )
+
+    client = FlagsmithClient(
+        "https://api.flagsmith.com",
+        "pagination-test-secret",
+        transport=httpx.MockTransport(handler),
+    )
+
+    with pytest.raises(FlagsmithInvalidResponseError) as error:
+        await client.get_all("/api/v1/projects/")
+
+    assert len(requests) == 1
+    assert requests[0].headers["Accept-Encoding"] == "identity"
+    assert stream.yielded_chunks == 0
+    assert "pagination-test-secret" not in str(error.value)
+    assert "secret-response-body" not in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_get_all_does_not_trust_large_content_length_over_actual_body():
+    client = FlagsmithClient(
+        "https://api.flagsmith.com",
+        "pagination-test-secret",
+        transport=httpx.MockTransport(
+            lambda _: httpx.Response(
+                200,
+                headers={"Content-Length": "1000000"},
+                json={"results": [{"id": 1}], "next": None},
+            )
+        ),
+    )
+
+    assert await client.get_all("/api/v1/projects/") == [{"id": 1}]
 
 
 @pytest.mark.asyncio

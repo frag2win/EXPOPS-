@@ -9,7 +9,7 @@ from app.api.dependencies import get_current_principal, get_flagsmith_adapter
 from app.db.runtime import session_scope, transaction_scope
 from app.domain.identity import Principal
 from app.domain.experiments.models import (
-    ExperimentEngineHealth, ExperimentPlanResponse, ExperimentSpecification,
+    BoundedExperimentSpecification, ExperimentEngineHealth, ExperimentPlanResponse, ExperimentSpecification,
     ValidationReport,
 )
 from app.integrations.flagsmith.adapter import FlagsmithAdapter
@@ -76,12 +76,12 @@ async def experiment_health() -> ExperimentEngineHealth:
 
 
 @router.post("/validate", response_model=ValidationReport)
-async def validate_experiment(spec: ExperimentSpecification, adapter: FlagsmithAdapter = Depends(get_flagsmith_adapter)) -> ValidationReport:
+async def validate_experiment(spec: BoundedExperimentSpecification, adapter: FlagsmithAdapter = Depends(get_flagsmith_adapter)) -> ValidationReport:
     return await ExperimentPlanningService(adapter).validate(spec)
 
 
 @router.post("/plan", response_model=ExperimentPlanResponse)
-async def plan_experiment(spec: ExperimentSpecification, adapter: FlagsmithAdapter = Depends(get_flagsmith_adapter)) -> ExperimentPlanResponse:
+async def plan_experiment(spec: BoundedExperimentSpecification, adapter: FlagsmithAdapter = Depends(get_flagsmith_adapter)) -> ExperimentPlanResponse:
     return await ExperimentPlanningService(adapter).plan(spec)
 
 
@@ -178,7 +178,7 @@ def _review_response(identity, version) -> PlanReviewResponse:
 
 @router.post("/plans", response_model=PersistedExperimentPlan, status_code=status.HTTP_201_CREATED)
 async def persist_experiment_plan(
-    spec: ExperimentSpecification,
+    spec: BoundedExperimentSpecification,
     request: Request,
     principal: Principal = Depends(get_current_principal),
     adapter: FlagsmithAdapter = Depends(get_flagsmith_adapter),
@@ -200,7 +200,7 @@ async def persist_experiment_plan(
 @router.post("/plans/{plan_id}/versions", response_model=PersistedExperimentPlan, status_code=status.HTTP_201_CREATED)
 async def append_experiment_plan_version(
     plan_id: str,
-    spec: ExperimentSpecification,
+    spec: BoundedExperimentSpecification,
     request: Request,
     principal: Principal = Depends(get_current_principal),
     adapter: FlagsmithAdapter = Depends(get_flagsmith_adapter),

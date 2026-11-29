@@ -11,7 +11,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.api.routes import router
 from app.api.experiment_routes import router as experiment_router
-from app.core.request_limits import DraftRequestSizeLimitMiddleware
+from app.core.request_limits import RequestBodySizeLimitMiddleware
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
 from app.db.runtime import DatabaseRuntime, create_database_runtime
@@ -22,6 +22,15 @@ from app.llm.errors import GeminiProviderError, LLMError
 from app.persistence.experiment_plans import PlanIntegrityError
 
 logger = logging.getLogger("experimentops")
+
+_SAFE_VALIDATION_MESSAGES = {
+    "missing": "Required field is missing.",
+    "string_too_long": "Text exceeds the maximum permitted length.",
+    "string_too_short": "Text is shorter than the minimum permitted length.",
+    "too_long": "Collection exceeds the maximum permitted item count.",
+    "too_short": "Collection has fewer than the required items.",
+    "value_error": "Structured input violates a validation rule.",
+}
 
 
 def create_app(settings: Settings | None = None, adapter: FlagsmithAdapter | None = None) -> FastAPI:
@@ -58,7 +67,7 @@ def create_app(settings: Settings | None = None, adapter: FlagsmithAdapter | Non
     application.state.settings = config
     application.state.database_runtime = None
     application.state.database_startup_failed = False
-    application.add_middleware(DraftRequestSizeLimitMiddleware)
+    application.add_middleware(RequestBodySizeLimitMiddleware)
     api_key = config.flagsmith_api_key.get_secret_value() if config.flagsmith_api_key else None
     application.state.flagsmith_adapter = adapter or FlagsmithAdapter(
         FlagsmithClient(config.flagsmith_api_url, api_key, config.flagsmith_timeout_seconds)
@@ -128,7 +137,17 @@ def create_app(settings: Settings | None = None, adapter: FlagsmithAdapter | Non
     async def request_validation_handler(request: Request, exc: RequestValidationError) -> JSONResponse:
         request_id = getattr(request.state, "request_id", "unknown")
         # Never serialize Pydantic's `input` or `ctx`: request bodies can contain secrets.
-        issues = [{"location": [str(part) for part in error.get("loc", ())], "message": "Field has an invalid value.", "type": error.get("type", "value_error")} for error in exc.errors()]
+        issues = [
+            {
+                "location": [str(part) for part in error.get("loc", ())],
+                "message": _SAFE_VALIDATION_MESSAGES.get(
+                    error.get("type", "value_error"),
+                    "Field has an invalid value.",
+                ),
+                "type": error.get("type", "value_error"),
+            }
+            for error in exc.errors()
+        ]
         return JSONResponse(status_code=422, content={"error": {"code": "REQUEST_VALIDATION_FAILED", "message": "Request validation failed", "issues": issues}, "request_id": request_id})
 
     application.include_router(router)
