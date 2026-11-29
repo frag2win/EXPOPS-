@@ -49,27 +49,58 @@ from app.persistence.experiment_decisions import (
     record_plan_decision,
     rejection_revalidation_snapshot,
 )
-from app.main import create_app
 from app.llm.protocols import GenerationUsage, StructuredGeneration
-
-
-pytestmark = pytest.mark.skipif(
-    os.getenv("EXPOPS_POSTGRES_INTEGRATION") != "1"
-    or not os.getenv("TEST_DATABASE_URL"),
-    reason="Set EXPOPS_POSTGRES_INTEGRATION=1 and TEST_DATABASE_URL to opt in",
+from postgres_identity_guard import (
+    PostgreSQLTestDatabaseSafetyError,
+    integration_skip_reason,
+    pin_postgres_client_environment,
+    require_test_database_url,
+    verify_test_database_identity,
 )
+
+_INTEGRATION_SKIP_REASON = integration_skip_reason(os.environ)
+pytestmark = pytest.mark.skipif(
+    _INTEGRATION_SKIP_REASON is not None,
+    reason=_INTEGRATION_SKIP_REASON or "",
+)
+
+
+@pytest.fixture(autouse=True)
+def _pin_postgres_client_environment(monkeypatch):
+    pin_postgres_client_environment(
+        monkeypatch.setenv,
+        lambda name: monkeypatch.delenv(name, raising=False),
+    )
 
 
 def _principal(owner: str) -> Principal:
     return Principal(subject=owner)
 
 
+def _verified_test_database_url() -> str:
+    if os.getenv("EXPOPS_POSTGRES_INTEGRATION") != "1":
+        raise PostgreSQLTestDatabaseSafetyError(
+            "PostgreSQL integration opt-in is required; refusing to run."
+        )
+    database_url = require_test_database_url(os.getenv("TEST_DATABASE_URL"))
+    run_with_database_event_loop(
+        verify_test_database_identity(
+            database_url,
+            os.getenv("DATABASE_URL"),
+        )
+    )
+    return database_url
+
+
 def test_postgresql_connectivity_and_transaction_rollback():
-    run_with_database_event_loop(_verify_postgresql_connectivity_and_transaction_rollback())
+    database_url = _verified_test_database_url()
+    run_with_database_event_loop(
+        _verify_postgresql_connectivity_and_transaction_rollback(database_url)
+    )
 
 
-async def _verify_postgresql_connectivity_and_transaction_rollback():
-    settings = Settings(_env_file=None, database_url=os.environ["TEST_DATABASE_URL"])
+async def _verify_postgresql_connectivity_and_transaction_rollback(database_url: str):
+    settings = Settings(_env_file=None, database_url=database_url)
     runtime = create_database_runtime(settings.database_url)
     table_name = f"m41_rollback_{uuid4().hex}"
     try:
@@ -93,7 +124,7 @@ async def _verify_postgresql_connectivity_and_transaction_rollback():
 
 
 def test_postgresql_immutable_plan_persistence_and_concurrent_versions(monkeypatch):
-    database_url = os.environ["TEST_DATABASE_URL"]
+    database_url = _verified_test_database_url()
     original_owner = os.getenv("LOCAL_OWNER_SUBJECT")
     owner = f"integration-owner-{uuid4()}"
     monkeypatch.setenv("DATABASE_URL", database_url)
@@ -790,6 +821,8 @@ async def _verify_postgresql_decisions(runtime, owner: str):
 
 
 async def _verify_draft_api_round_trip(runtime, database_url: str, owner: str):
+    from app.main import create_app
+
     class MockProvider:
         provider_name = "mock"
         model_name = "mock-gemini"
@@ -994,3 +1027,306 @@ async def _verify_draft_api_round_trip(runtime, database_url: str, owner: str):
         )
         assert corrupted_review.status_code == 500
         assert corrupted_review.json()["error"]["code"] == "PLAN_INTEGRITY_FAILED"
+
+
+def _build_approvable_plan_and_report(name: str) -> tuple[ExperimentPlanResponse, ValidationReport]:
+    specification = ExperimentSpecification.model_validate({
+        "name": name,
+        "description": "A fully specified test-only plan.",
+        "hypothesis": "A stable variant improves purchases.",
+        "project": "project-id",
+        "environment": "environment-id",
+        "feature_key": "checkout_simplified",
+        "variants": [
+            {"key": "control", "role": "control", "value": False, "allocation": "70"},
+            {"key": "simplified", "role": "treatment", "value": True, "allocation": "30"},
+        ],
+        "primary_metric": {
+            "name": "Purchases",
+            "event_name": "purchase_completed",
+            "aggregation": "occurrence",
+            "direction": "up",
+        },
+        "instrumentation": {
+            "sdk_readiness": "ready",
+            "sdk_evidence": "Integration test fixture",
+            "exposure_identity_strategy": "stable_user_id",
+            "conversion_identity_strategy": "stable_user_id",
+            "exposure_event_requirement": "Emit assignment exposure",
+            "conversion_event_name": "purchase_completed",
+        },
+    })
+    prerequisites = PrerequisiteSnapshot(
+        project_status=ReadinessStatus.AVAILABLE,
+        project_message="Test-only verified project.",
+        project=ResolvedProject(id="project-id", name="Test project"),
+        environment_status=ReadinessStatus.AVAILABLE,
+        environment_message="Test-only verified environment.",
+        environment=ResolvedEnvironment(
+            id="environment-id",
+            name="Test environment",
+            project_id="project-id",
+        ),
+        feature_status=ReadinessStatus.AVAILABLE,
+        feature_message="Test-only verified feature.",
+        feature=ResolvedFeature(
+            id="feature-id",
+            name="checkout_simplified",
+            feature_type="MULTIVARIATE",
+            multivariate_options=[
+                ResolvedVariantOption(
+                    id="option-control",
+                    key="control",
+                    value_type="boolean",
+                    value=False,
+                ),
+                ResolvedVariantOption(
+                    id="option-simplified",
+                    key="simplified",
+                    value_type="boolean",
+                    value=True,
+                ),
+            ],
+        ),
+        feature_experiment_status=ReadinessStatus.AVAILABLE,
+        feature_experiment_message="Test-only keyed options.",
+        warehouse_status=ReadinessStatus.AVAILABLE,
+        warehouse_message="Test-only verified warehouse fixture.",
+        warehouse_evidence="Test-only warehouse evidence.",
+    )
+    report = validate_experiment(specification, prerequisites)
+    assert report.overall_status == PlanReadiness.READY_FOR_REVIEW
+    plan_response = ExperimentPlanResponse(
+        plan=ExperimentPlan(
+            summary="Persisted test-only approvable proposal.",
+            specification=specification,
+        ),
+        validation=report,
+    )
+    return plan_response, report
+
+
+def test_postgresql_concurrent_approved_vs_rejected_decision_race():
+    database_url = _verified_test_database_url()
+    run_with_database_event_loop(
+        _verify_concurrent_approved_vs_rejected_decision_race(database_url)
+    )
+
+
+async def _verify_concurrent_approved_vs_rejected_decision_race(database_url: str):
+    settings = Settings(_env_file=None, database_url=database_url)
+    runtime = create_database_runtime(settings.database_url)
+    principal = _principal(f"integration-race-owner-{uuid4()}")
+    try:
+        plan_response, report = _build_approvable_plan_and_report(
+            f"PostgreSQL concurrent race {uuid4().hex}",
+        )
+        async with transaction_scope(runtime.session_factory) as session:
+            identity, version = await create_plan(session, principal, plan_response)
+
+        approval_revalidation = build_revalidation_snapshot(
+            identity.id,
+            version.version,
+            version.content_hash,
+            report,
+        )
+        assert approval_revalidation.outcome.value == "PASSED"
+        rejection_revalidation = rejection_revalidation_snapshot(
+            identity.id,
+            version.version,
+            version.content_hash,
+        )
+
+        # Synchronize both tasks right before invoking record_plan_decision so
+        # both independent transactions contend on the plan row lock.
+        barrier = asyncio.Barrier(2)
+
+        async def submit_approve():
+            await asyncio.wait_for(barrier.wait(), timeout=5.0)
+            try:
+                saved, was_idempotent = await record_plan_decision(
+                    runtime.session_factory,
+                    principal=principal,
+                    plan_id=identity.id,
+                    plan_version=version.version,
+                    content_hash=version.content_hash,
+                    decision_type=DecisionType.APPROVED,
+                    idempotency_key=f"pg-race-approve-{uuid4().hex}",
+                    revalidation=approval_revalidation,
+                )
+                return ("winner", saved, was_idempotent)
+            except DecisionConflictError as exc:
+                return ("conflict", DecisionType.APPROVED, exc)
+
+        async def submit_reject():
+            await asyncio.wait_for(barrier.wait(), timeout=5.0)
+            try:
+                saved, was_idempotent = await record_plan_decision(
+                    runtime.session_factory,
+                    principal=principal,
+                    plan_id=identity.id,
+                    plan_version=version.version,
+                    content_hash=version.content_hash,
+                    decision_type=DecisionType.REJECTED,
+                    idempotency_key=f"pg-race-reject-{uuid4().hex}",
+                    revalidation=rejection_revalidation,
+                    rejection_reason="Competing concurrent rejection.",
+                )
+                return ("winner", saved, was_idempotent)
+            except DecisionConflictError as exc:
+                return ("conflict", DecisionType.REJECTED, exc)
+
+        results = await asyncio.wait_for(
+            asyncio.gather(submit_approve(), submit_reject()),
+            timeout=15.0,
+        )
+        winners = [item for item in results if item[0] == "winner"]
+        conflicts = [item for item in results if item[0] == "conflict"]
+        assert len(winners) == 1
+        assert len(conflicts) == 1
+        _, winning_decision, was_idempotent = winners[0]
+        assert was_idempotent is False
+        assert winning_decision.decision_type in {
+            DecisionType.APPROVED,
+            DecisionType.REJECTED,
+        }
+        assert conflicts[0][1] != winning_decision.decision_type
+
+        async with runtime.session_factory() as session:
+            async with session.begin():
+                decision_count = await session.scalar(
+                    text("SELECT count(*) FROM experiment_plan_decisions WHERE plan_id = :id"),
+                    {"id": identity.id},
+                )
+                audit_count = await session.scalar(
+                    text("SELECT count(*) FROM experiment_plan_decision_audit WHERE plan_id = :id"),
+                    {"id": identity.id},
+                )
+                assert decision_count == 1
+                assert audit_count == 1
+                history = await get_plan_decisions(
+                    session,
+                    identity.id,
+                    principal,
+                    offset=0,
+                    limit=20,
+                )
+                assert history is not None
+                items, total = history
+                assert total == 1 and len(items) == 1
+                assert items[0].id == winning_decision.id
+                assert items[0].decision_type == winning_decision.decision_type
+                assert items[0].audit.id == winning_decision.audit.id
+                assert items[0].audit.audit_hash == winning_decision.audit.audit_hash
+    finally:
+        await runtime.dispose()
+
+
+def test_postgresql_approved_rollback_after_audit_write_failure():
+    database_url = _verified_test_database_url()
+    run_with_database_event_loop(
+        _verify_approved_rollback_after_audit_write_failure(database_url)
+    )
+
+
+async def _verify_approved_rollback_after_audit_write_failure(database_url: str):
+    settings = Settings(_env_file=None, database_url=database_url)
+    runtime = create_database_runtime(settings.database_url)
+    principal = _principal(f"integration-approval-rollback-{uuid4()}")
+    suffix = uuid4().hex
+    function_name = f"test_fail_approved_audit_{suffix}"
+    trigger_name = f"test_fail_approved_audit_{suffix}"
+    try:
+        plan_response, report = _build_approvable_plan_and_report(
+            f"PostgreSQL approval audit rollback {suffix}",
+        )
+        async with transaction_scope(runtime.session_factory) as session:
+            identity, version = await create_plan(session, principal, plan_response)
+
+        approval_revalidation = build_revalidation_snapshot(
+            identity.id,
+            version.version,
+            version.content_hash,
+            report,
+        )
+        assert approval_revalidation.outcome.value == "PASSED"
+
+        async with runtime.engine.begin() as connection:
+            await connection.execute(text(
+                f"""
+                CREATE FUNCTION {function_name}()
+                RETURNS trigger
+                LANGUAGE plpgsql
+                AS $$
+                BEGIN
+                    RAISE EXCEPTION 'injected approved audit failure';
+                END;
+                $$;
+                """
+            ))
+            await connection.execute(text(
+                f"""
+                CREATE TRIGGER {trigger_name}
+                BEFORE INSERT ON experiment_plan_decision_audit
+                FOR EACH ROW EXECUTE FUNCTION {function_name}();
+                """
+            ))
+        try:
+            with pytest.raises(DBAPIError):
+                await record_plan_decision(
+                    runtime.session_factory,
+                    principal=principal,
+                    plan_id=identity.id,
+                    plan_version=version.version,
+                    content_hash=version.content_hash,
+                    decision_type=DecisionType.APPROVED,
+                    idempotency_key=f"pg-approved-audit-fail-{suffix}",
+                    revalidation=approval_revalidation,
+                )
+        finally:
+            async with runtime.engine.begin() as connection:
+                await connection.execute(text(
+                    f"DROP TRIGGER IF EXISTS {trigger_name} ON experiment_plan_decision_audit"
+                ))
+                await connection.execute(text(f"DROP FUNCTION IF EXISTS {function_name}()"))
+
+        async with runtime.session_factory() as session:
+            async with session.begin():
+                decision_count = await session.scalar(
+                    text("SELECT count(*) FROM experiment_plan_decisions WHERE plan_id = :id"),
+                    {"id": identity.id},
+                )
+                audit_count = await session.scalar(
+                    text("SELECT count(*) FROM experiment_plan_decision_audit WHERE plan_id = :id"),
+                    {"id": identity.id},
+                )
+                assert decision_count == 0
+                assert audit_count == 0
+
+        # Confirm the database remains usable after rollback and trigger cleanup.
+        saved, was_idempotent = await record_plan_decision(
+            runtime.session_factory,
+            principal=principal,
+            plan_id=identity.id,
+            plan_version=version.version,
+            content_hash=version.content_hash,
+            decision_type=DecisionType.APPROVED,
+            idempotency_key=f"pg-approved-after-cleanup-{suffix}",
+            revalidation=approval_revalidation,
+        )
+        assert was_idempotent is False
+        assert saved.decision_type == DecisionType.APPROVED
+        async with runtime.session_factory() as session:
+            async with session.begin():
+                decision_count = await session.scalar(
+                    text("SELECT count(*) FROM experiment_plan_decisions WHERE plan_id = :id"),
+                    {"id": identity.id},
+                )
+                audit_count = await session.scalar(
+                    text("SELECT count(*) FROM experiment_plan_decision_audit WHERE plan_id = :id"),
+                    {"id": identity.id},
+                )
+                assert decision_count == 1
+                assert audit_count == 1
+    finally:
+        await runtime.dispose()
