@@ -153,6 +153,7 @@ class FlagsmithClient:
             base_url=self.base_url,
             headers={"Authorization": f"Api-Key {self._api_key}", "Accept": "application/json"},
             timeout=httpx.Timeout(self.timeout),
+            follow_redirects=False,
             transport=self._transport,
         )
 

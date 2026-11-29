@@ -44,3 +44,8 @@ class FlagsmithUnavailableError(FlagsmithError):
 class FlagsmithInvalidResponseError(FlagsmithError):
     code = "FLAGSMITH_INVALID_RESPONSE"
     status_code = 502
+
+
+class FlagsmithUnsupportedOperationError(FlagsmithError):
+    code = "FLAGSMITH_UNSUPPORTED_OPERATION"
+    status_code = 400

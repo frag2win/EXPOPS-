@@ -48,6 +48,7 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     flagsmith_api_url: str = "https://api.flagsmith.com"
     flagsmith_api_key: SecretStr | None = None
+    flagsmith_write_api_key: SecretStr | None = None
     flagsmith_timeout_seconds: float = Field(default=10.0, gt=0, le=120)
     gemini_api_key: SecretStr | None = None
     gemini_model: str = "gemini-3.5-flash-lite"
