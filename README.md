@@ -1,339 +1,382 @@
-# ExperimentOps
+# ExperimentOps — AI-Assisted Experimentation Governance
 
-**Long-term product vision:** an AI-assisted, approval-first control plane
-for managing Flagsmith experiments. Milestone 3 adds optional LLM-assisted
-specification drafting; deterministic validation remains authoritative.
+**Track 2 — AI Agents and Feature Flags** · **AI proposes. Deterministic validation decides. Humans authorize.**
 
-The long-term goal is to turn a developer's intent into a validated,
-reviewable plan and support approved management-plane operations through
-Flagsmith. Current implementation also offers an optional AI-assisted draft
-and exact-version approval/rejection; execution remains disabled.
+ExperimentOps is an approval-first experimentation governance platform built on **FastAPI**, **React + TypeScript**, **PostgreSQL**, **Google Gemini**, and **Flagsmith**. It turns natural-language experiment ideas into structured, provenance-tracked specifications, validates them deterministically against live Flagsmith state, persists immutable SHA-256-verified plan versions, and gates execution behind explicit human approval.
 
-> **Project status:** Milestones 1 and 2, plus Milestone 3 AI-assisted
-> specification drafting, M4.2 immutable plan persistence, M4.3 read-only
-> plan review, M4.4 local identity, and M4.5 human decisions are implemented.
-> Approval revalidates the exact persisted version and fails closed when any
-> readiness is unknown. No Flagsmith writes, experiment execution, or frontend
-> are implemented.
+> **Repository:** <https://github.com/frag2win/EXPOPS/>
 
-## The problem
+---
 
-Developers can manage feature flags and experiments through the
-Flagsmith dashboard and APIs, but a multi-step experiment still requires
-understanding the project's current state, choosing a safe
-configuration, checking prerequisites, creating the required resources,
-and tracking the experiment lifecycle.
+## Table of Contents
 
-ExperimentOps aims to make that workflow safer and easier without
-pretending that an LLM can infer missing facts or replace the
-application's instrumentation.
+- [Problem Statement](#problem-statement)
+- [Solution](#solution)
+- [Architecture](#architecture)
+- [Core Workflow](#core-workflow)
+- [Technology Stack](#technology-stack)
+- [Project Structure](#project-structure)
+- [Features](#features)
+- [API Documentation](#api-documentation)
+- [Local Setup](#local-setup)
+- [Configuration](#configuration)
+- [Testing](#testing)
+- [Security and Governance](#security-and-governance)
+- [Current Limitations](#current-limitations)
+- [Demo Walkthrough](#demo-walkthrough)
+- [Roadmap](#roadmap)
+- [Contributing and License](#contributing-and-license)
 
-## Product boundary
+---
 
-The following describes the intended product, not completed functionality:
+## Problem Statement
 
-ExperimentOps is **not**: - a replacement for Flagsmith; - a game or
-application analytics SDK; - a tool that fabricates experiment traffic
-or results; - a generic chat interface that only writes instructions; -
-an autonomous production-change bot.
+Feature flags make controlled rollouts possible, but turning an experiment idea into a safe production change still creates operational friction and risk:
 
-ExperimentOps **is**: - a natural-language interface for planning
-Flagsmith experiments; - a read-before-write workflow that inspects the
-connected Flagsmith project; - a validator that checks prerequisites and
-configuration consistency; - an approval-gated executor for supported
-Flagsmith operations; - an audit trail for plans, approvals, execution
-and outcomes.
+- **Manual specification overhead:** Engineers must translate product hypotheses into exact flag keys, variant values, traffic allocations, and metric definitions.
+- **Flagsmith state drift:** Choosing variant keys or value types without checking live feature metadata causes runtime mismatches.
+- **Missing metrics and instrumentation:** Experiments fail silently when primary conversion events, identity strategies, or SDK readiness are assumed rather than verified.
+- **Unverified infrastructure readiness:** Launching without confirmed warehouse/analytics connectivity compromises measurement.
+- **Unsafe AI automation:** Letting an LLM infer missing allocations, fabricate metrics, or directly mutate feature flags introduces silent production risk.
+- **Lack of governance and auditability:** Teams need immutable plan snapshots, explicit human sign-off, and tamper-evident audit trails.
 
-## Intended MVP workflow (not implemented end-to-end)
+---
 
-1.  Developer describes the experiment.
-2.  Agent extracts the hypothesis, variants, allocation, success metric,
-    environment and application event requirements.
-3.  Agent inspects the connected Flagsmith project and environment.
-4.  Agent checks prerequisites, including experimentation/warehouse
-    readiness.
-5.  Agent produces a structured plan and validation report.
-6.  Developer explicitly approves the plan.
-7.  Backend executes the supported operations through the Flagsmith
-    Management API / CLI.
-8.  Agent reports the actual execution result and links to the
-    experiment.
-9.  Once real application events arrive, the user can refresh and
-    inspect the experiment results.
+## Solution
 
-**Important:** creating an experiment does not create real user traffic.
-Exposures and conversion events must come from a real instrumented
-application or a clearly labelled local test harness. Any test traffic
-must be explicitly identified as test data.
+ExperimentOps separates **AI proposal**, **deterministic validation**, **human authorization**, and **controlled execution** into distinct, auditable stages:
 
-## Proposed stack
+| Capability | Status | What ExperimentOps Does |
+| --- | --- | --- |
+| Natural-language drafting (Gemini) | Implemented | Converts plain-English intent into a structured `GeneratedDraftContent` envelope via `google-genai` JSON Schema output; tags every field with provenance (`USER_PROVIDED`, `USER_CONFIRMED`, `AI_INFERRED`, `UNKNOWN`). |
+| Deterministic planning & validation | Implemented | Inspects live Flagsmith projects, environments, and features; validates allocations, variant types, metrics, and instrumentation; computes readiness (`INVALID`, `NEEDS_INPUT`, `BLOCKED`, `READY_FOR_REVIEW`). |
+| Live Flagsmith discovery | Implemented | Reads organizations' projects, environments, and feature catalogs (`STANDARD` and `MULTIVARIATE` options) without exposing environment API keys. |
+| Immutable plan persistence | Implemented | Stores versioned plans in PostgreSQL with canonical SHA-256 content hashes and DB triggers blocking `UPDATE`/`DELETE` on version snapshots. |
+| Human approval & rejection | Implemented | Requires explicit `Idempotency-Key` decisions; approval reruns live Flagsmith validation and fails closed when any prerequisite is missing or `UNKNOWN`. |
+| Controlled Flagsmith execution | Implemented (Scoped) | Executes allowlisted multivariate option creates/updates bound to an exact `APPROVED` decision and `content_hash`, followed by read-after-write GET verification. |
+| Full experiment launch & metrics sync | Planned / Not Implemented | Automated warehouse readiness verification, metric creation, and full Flagsmith experiment launch are not yet implemented. |
 
--   Backend: Python 3.12+, FastAPI, Pydantic
--   Frontend: React + TypeScript + Vite
--   Persistence: PostgreSQL (SQLite may be used for the first local
-    spike if time is constrained)
--   Agent orchestration: provider-agnostic tool-calling layer; start
-    with a single agent and deterministic tools
--   Flagsmith: Management API and/or supported Flagsmith CLI commands
--   Tests: pytest, HTTPX, frontend unit tests
--   Local development: Docker Compose
+---
 
-The LLM must never hold a raw Flagsmith admin key in its prompt.
-Credentials stay server-side and tools enforce authorization and
-approval.
+## Architecture
 
-## Repository map
+Gemini never accesses Flagsmith credentials, Flagsmith APIs, or PostgreSQL directly. All external reads, deterministic validation, persistence, and execution happen inside the FastAPI backend.
 
-``` text
-.
-├── README.md
+```mermaid
+flowchart LR
+    User["Operator / Judge"] --> UI["React + Vite Frontend\n(127.0.0.1:5173)"]
+    UI -->|"/api & /health proxy"| API["FastAPI Backend\n(127.0.0.1:8000)"]
+
+    API -->|"Drafting prompt + schema"| Gemini["Gemini Drafting Adapter\n(google-genai)"]
+    Gemini -->|"Structured JSON proposal"| API
+
+    API -->|"Validate proposal"| Engine["Deterministic Planning Engine"]
+    Engine -->|"Read-only catalog lookup"| FlagRead["Flagsmith Read Adapter"]
+    FlagRead <-->|"Management API GET"| Flagsmith["Flagsmith Cloud"]
+
+    API -->|"Persist plans & versions"| DB[("PostgreSQL 16\nImmutable Snapshots")]
+    API -->|"Approve / Reject / Execute"| Workflow["Approval & Controlled\nExecution Workflow"]
+    Workflow -->|"Revalidate & apply allowlisted\nmultivariate options"| FlagWrite["Flagsmith Write Adapter"]
+    FlagWrite <-->|"Management API POST/PATCH + GET verify"| Flagsmith
+    Workflow -->|"Append-only records"| Audit[("Decision & Execution\nAudit Tables")]
+```
+
+---
+
+## Core Workflow
+
+Drafting, persistence, approval, and execution are strictly separate operations:
+
+1. **Select target context:** Pick a Flagsmith project, environment, and feature from the live read-only catalog.
+2. **Describe the experiment:** Enter a natural-language objective (plus any known constraints or variants).
+3. **Preview statelessly (`POST /api/v1/experiments/draft`):** Gemini extracts a structured specification without saving anything to PostgreSQL.
+4. **Validate deterministically:** The planning engine checks live Flagsmith metadata, variant allocations, metric fields, instrumentation evidence, and warehouse readiness (`UNKNOWN` when unverified).
+5. **Persist an immutable plan (`POST /api/v1/experiments/drafts` or `POST /api/v1/experiments/plans`):** Saves plan identity + version `1` with a canonical SHA-256 `content_hash`.
+6. **Review evidence and missing inputs:** Inspect `missing_information`, `blocking_reasons`, provenance, and version history.
+7. **Approve or reject (`POST .../approve` or `POST .../reject`):** Approval reruns live Flagsmith validation and rejects incomplete plans with HTTP `422`; rejection records a required `reason`.
+8. **Execute controlled updates (`POST .../execute`):** Only when an exact `APPROVED` decision and matching `content_hash` exist, apply allowlisted multivariate option updates and verify via read-after-write `GET`.
+9. **Audit the lifecycle:** Inspect immutable decision records and execution audit trails.
+
+---
+
+## Technology Stack
+
+| Layer | Technologies Used |
+| --- | --- |
+| **Backend** | Python 3.12+, FastAPI, Pydantic v2, `pydantic-settings`, Uvicorn, HTTPX |
+| **Database & Migrations** | PostgreSQL 16, SQLAlchemy 2.0 (async), Alembic, Psycopg 3 (`psycopg[binary]`) |
+| **AI Drafting** | Google Gemini (`google-genai`), configured default model `gemini-3.5-flash-lite` |
+| **Feature Management** | Flagsmith Management API (read adapter + allowlisted multivariate-option write adapter) |
+| **Frontend** | React 19, TypeScript, Vite 7, Tailwind CSS v4, TanStack React Query, React Router v7, Lucide React |
+| **Testing & Tooling** | `pytest`, `pytest-asyncio`, `asgi-lifespan`, FastAPI `TestClient`, ESLint, `tsc` |
+
+---
+
+## Project Structure
+
+```text
+EXPOPS/
 ├── .env.example
 ├── .gitignore
-├── docs/
-│   ├── 01-PRD.md
-│   ├── 02-SRS.md
-│   ├── 03-SYSTEM-ARCHITECTURE.md
-│   ├── 04-TECHNICAL-DESIGN.md
-│   ├── 05-AGENT-DESIGN.md
-│   ├── 06-FLAGSMITH-INTEGRATION.md
-│   ├── 07-API-SPECIFICATION.md
-│   ├── 08-DATABASE-DESIGN.md
-│   ├── 09-SECURITY-AND-SAFETY.md
-│   ├── 10-MVP-ROADMAP.md
-│   ├── 11-TESTING-STRATEGY.md
-│   ├── 12-HACKATHON-SUBMISSION.md
-│   └── 13-EXPERIMENT-PLANNING-AND-VALIDATION.md
+├── LICENSE
+├── README.md
 ├── backend/
-├── frontend/
-├── tests/
-└── scripts/
+│   ├── alembic.ini
+│   ├── pyproject.toml
+│   ├── run_windows.py
+│   ├── app/
+│   │   ├── main.py
+│   │   ├── agents/          # Gemini specification drafting agent & provenance
+│   │   ├── api/             # FastAPI routers, dependencies, schemas
+│   │   ├── core/            # Settings, logging, request-size limits
+│   │   ├── db/              # Async SQLAlchemy engine, session, ORM models
+│   │   ├── domain/          # Experiment, draft, decision, execution, identity models & validator
+│   │   ├── integrations/    # Flagsmith read/write HTTP clients & adapters
+│   │   ├── llm/             # Gemini provider, schema adaptation, redacted error mapping
+│   │   ├── persistence/     # Immutable plan, decision, and execution repositories
+│   │   └── services/        # Deterministic planning & controlled execution services
+│   ├── migrations/
+│   │   ├── env.py
+│   │   └── versions/        # m4_1_empty_foundation -> m5_1_execution_persistence
+│   └── tests/               # Unit tests & optional live PostgreSQL/Flagsmith integration tests
+├── docs/                    # Architecture, SRS, API, DB, security, and milestone specs (01–14)
+└── frontend/
+    ├── package.json
+    ├── vite.config.ts       # Proxies /api and /health to http://127.0.0.1:8000
+    └── src/
+        ├── App.tsx
+        ├── components/      # Layout shell, UI primitives, readiness/decision badges
+        ├── hooks/           # React Query hooks and workspace context
+        ├── layouts/         # AppLayout (sidebar + top bar + main content)
+        ├── pages/           # Overview, Projects, Builder, Plans, Approvals, Executions, Audit, Settings
+        ├── services/        # Typed fetch API client
+        └── types/           # TypeScript API contracts
 ```
 
-## First milestone
+---
 
-Do not start with a complex multi-agent framework. First prove one
-vertical slice:
+## Features
 
--   connect to a non-production Flagsmith environment;
--   read the project/environment and current flags;
--   accept an experiment brief;
--   generate a plan without writing;
--   validate the plan;
--   require approval;
--   execute one supported operation;
--   verify the result by reading Flagsmith again.
+- **AI-Assisted Drafting:** Structured Gemini output with strict JSON Schema validation, high-risk field suppression (preventing AI-invented `feature_id`, allocations, or event names), and field-level provenance tracking.
+- **Deterministic Validation:** Exact `Decimal` allocation summation (`100%`), variant role/value/type checks, metric completeness checks, and explicit `NEEDS_INPUT` / `BLOCKED` / `READY_FOR_REVIEW` readiness states.
+- **Flagsmith Integration:** Live read-only project, environment, and feature catalog discovery (`GET`), plus guarded multivariate-option writes (`POST`/`PATCH`) with mandatory read-after-write `GET` verification.
+- **Immutable Persistence:** Separate plan identities and append-only version snapshots verified by canonical SHA-256 hashes and protected by PostgreSQL triggers.
+- **Human Approval:** Server-enforced principal (`LOCAL_OWNER_SUBJECT`), `Idempotency-Key` deduplication, 60-second live revalidation freshness checks, and mandatory rejection reasons.
+- **Controlled Execution:** Execution is strictly decoupled from drafting and approval, bound to an exact `decision_id` and `content_hash`, and limited to allowlisted multivariate option operations.
+- **Auditability:** Transactional decision audit rows and execution state-transition audit trails with canonical `audit_hash` values.
+- **Frontend Dashboard:** 8-route dark-theme operator console for discovery, drafting, plan snapshot review, approval gating, execution status, audit inspection, and runtime diagnostics.
 
-Milestone 1 provides read-only discovery. Milestone 2 adds structured
-specifications, deterministic validation, a reviewable proposal and explicit
-prerequisite status. Milestone 3 optionally drafts fields from natural
-language and marks provenance and confirmation requirements. A
-`READY_FOR_REVIEW` plan is not approved or executed.
-Warehouse readiness and SDK instrumentation are unknown unless supplied as
-operator evidence; the backend does not independently verify either.
+---
 
-## Run the backend
+## API Documentation
 
-Requirements: Python 3.12 or newer. Copy `.env.example` to `.env` in the
-repository root and set `FLAGSMITH_API_KEY` to an organization Management
-API token. Keep the token server-side; the API never returns it. The
-default Cloud URL is `https://api.flagsmith.com`; set
-`FLAGSMITH_API_URL` for a self-hosted instance.
+All endpoints are served from `http://127.0.0.1:8000` (interactive OpenAPI docs at `/docs`).
 
-The template's `DATABASE_URL` uses the PostgreSQL Psycopg 3 driver and explicit
-placeholders. Database configuration is optional. When configured, M4.1
-creates an async SQLAlchemy engine during application lifespan and exposes
-`GET /health/database`; existing M1–M3 endpoints do not require PostgreSQL.
-M4.2 stores stable plan identities separately from immutable version
-snapshots. Apply migrations before using persistence routes. Set the
-server-side `LOCAL_OWNER_SUBJECT` to select the local principal (the example
-configuration uses `local-development`); set it explicitly in the server
-environment before using persisted-plan routes. The subject is trimmed and
-validated as printable text of at most 255 characters; missing or invalid
-configuration fails closed with a sanitized service-unavailable response.
-The authenticated principal is
-resolved once through a shared server-side dependency. Client bodies,
-query parameters, and headers cannot select or override it. All persisted
-plan creation, listing, current reads, history reads, and exact-version reads
-are scoped to this principal. This identity is also the actor recorded for
-M4.5 decisions; client-supplied identity is never accepted.
-Snapshot retrieval verifies a versioned canonical SHA-256 hash. The dedicated `POST
-/api/v1/experiments/drafts` workflow invokes the server-side drafting agent
-and persists its complete generated envelope and provenance; the existing
-`POST /api/v1/experiments/draft` remains ephemeral. Plan versions are protected
-against database `UPDATE` and `DELETE` by a PostgreSQL trigger. M4.5 adds
-immutable approval/rejection records and audit rows for exact plan versions.
-No route executes an experiment or modifies Flagsmith resources.
-Migrated ownerless legacy records retain a reserved local marker and remain
-visible to the active configured local principal after principal changes.
+> **Important distinction:**
+> - `POST /api/v1/experiments/draft` is a **stateless preview** — it runs Gemini + deterministic validation and returns `ExperimentDraftResponse` without writing to PostgreSQL.
+> - `POST /api/v1/experiments/drafts` **persists a plan** — it runs the same drafting + validation flow and saves plan version `1` in PostgreSQL (`201 Created`).
 
-`LOCAL_OWNER_SUBJECT` is a server-side actor label, not caller authentication.
-The supported local deployment binds only to a loopback interface; the Windows
-launcher rejects non-loopback `--host` values, and the Linux/macOS command below
-binds explicitly to `127.0.0.1`. Do not expose the backend directly on a LAN or
-the public internet. For remote access, keep the backend loopback-bound and put
-an authenticated reverse proxy in front of it. Verify the proxy authenticates
-every route and that clients cannot connect directly to the backend port.
-M4.3 adds a paginated, read-only plan list, current-plan review, and paginated
-version history. List summaries are selected from each paginated current row;
-their hashes are verified without loading historical snapshots. Current-plan,
-history-page, and exact-version reads also recompute and verify stored hashes.
-These responses report `integrity_status: "verified"` only after verification.
-Integrity failures return a sanitized `PLAN_INTEGRITY_FAILED` response. List
-and history pagination use `page` (default `1`) and `page_size` (default `20`,
-maximum `100`). No review endpoint changes plan state.
+| Method | Endpoint | Operation Type | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/health` | Read | Service liveness check |
+| `GET` | `/health/database` | Read | PostgreSQL configuration & reachability check |
+| `GET` | `/api/v1/connections/flagsmith/status` | Read | Flagsmith authentication status |
+| `GET` | `/api/v1/flagsmith/projects` | Read | List accessible Flagsmith projects |
+| `GET` | `/api/v1/flagsmith/projects/{project_id}/environments` | Read | List project environments (UUIDs, no env API keys) |
+| `GET` | `/api/v1/flagsmith/environments/{environment_id}` | Read | Get environment detail |
+| `GET` | `/api/v1/flagsmith/environments/{environment_id}/flags` | Read | List project feature catalog & multivariate options |
+| `GET` | `/api/v1/flagsmith/projects/{project_id}/flags/{feature_id}` | Read | Get single feature detail |
+| `GET` | `/api/v1/experiments/health` | Read | Deterministic engine status (`write_operations_enabled`) |
+| `POST` | `/api/v1/experiments/validate` | Read / Validate | Validate a structured `BoundedExperimentSpecification` |
+| `POST` | `/api/v1/experiments/plan` | Read / Plan | Generate an ephemeral deterministic plan proposal |
+| `POST` | `/api/v1/experiments/draft` | Draft (Stateless) | Gemini draft + validation preview (does **not** persist) |
+| `POST` | `/api/v1/experiments/drafts` | Draft + Persist | Gemini draft + validation + persist plan v1 (`201`) |
+| `POST` | `/api/v1/experiments/plans` | Persist | Persist a validated structured plan v1 (`201`) |
+| `POST` | `/api/v1/experiments/plans/{plan_id}/versions` | Persist | Append a new immutable plan version (`201`) |
+| `GET` | `/api/v1/experiments/plans` | Read | Paginated list of persisted plans for current principal |
+| `GET` | `/api/v1/experiments/plans/{plan_id}` | Read | Inspect current plan version & verify SHA-256 hash |
+| `GET` | `/api/v1/experiments/plans/{plan_id}/versions` | Read | Paginated version history with hash verification |
+| `GET` | `/api/v1/experiments/plans/{plan_id}/versions/{version_number}` | Read | Inspect an exact historical version snapshot |
+| `POST` | `/api/v1/experiments/plans/{plan_id}/versions/{version_number}/approve` | Approve | Live-revalidate & record `APPROVED` decision (`Idempotency-Key`) |
+| `POST` | `/api/v1/experiments/plans/{plan_id}/versions/{version_number}/reject` | Reject | Record `REJECTED` decision with required `reason` (`Idempotency-Key`) |
+| `GET` | `/api/v1/experiments/plans/{plan_id}/decisions` | Read | Paginated decision & audit history for a plan |
+| `GET` | `/api/v1/experiments/plans/{plan_id}/decisions/{decision_id}` | Read | Inspect a single decision & its audit record |
+| `POST` | `/api/v1/experiments/plans/{plan_id}/versions/{version_number}/execute` | Execute | Execute allowlisted Flagsmith multivariate option updates (`Idempotency-Key`) |
 
-M4.5 decision routes operate only on the current exact version:
+---
 
-- `POST /api/v1/experiments/plans/{plan_id}/versions/{version_number}/approve`
-  reruns deterministic validation using the stored specification and current
-  read-only Flagsmith data. It requires the `Idempotency-Key` header and
-  returns `422` with blocking reasons unless readiness and every required
-  prerequisite has explicit nonblank evidence and independent verification.
-  Revalidation evidence is accepted only for 60 seconds; older results return
-  `409`. The current warehouse inspector reports
-  `UNKNOWN`, so approval remains blocked until a verified warehouse readiness
-  source exists.
-- `POST /api/v1/experiments/plans/{plan_id}/versions/{version_number}/reject`
-  requires `{"reason":"..."}` and the `Idempotency-Key` header. Rejection
-  records the exact version without running approval revalidation.
-- `GET /api/v1/experiments/plans/{plan_id}/decisions?page=1&page_size=20`
-  lists the plan's immutable decisions; `page_size` is bounded to 100.
-- `GET /api/v1/experiments/plans/{plan_id}/decisions/{decision_id}` returns an
-  exact decision and its audit record.
+## Local Setup
 
-The configured local principal is the decision actor. A plan version can have
-only one terminal decision; retries with the same principal, idempotency key,
-and request return the original decision, while conflicting reuse returns
-`409`. Decision and audit writes share one transaction and PostgreSQL prevents
-their updates/deletions. These records do not change the plan, authorize
-execution, or enable Flagsmith writes.
-Put real local credentials only in the ignored root
-`.env`, never in `.env.example` or documentation. See
-[`docs/08-DATABASE-DESIGN.md`](docs/08-DATABASE-DESIGN.md) for setup and
-migration commands.
+### Prerequisites
 
-AI drafting is disabled unless a real Gemini API key is configured in the
-ignored `.env`:
+- Python **3.12+**
+- Node.js **20+** and `npm`
+- **PostgreSQL 16** (native installation or Docker container bound to `127.0.0.1:5432`)
+- A **Flagsmith** Management API token (and optional **Google Gemini** API key)
 
-```ini
-GEMINI_API_KEY=your_gemini_api_key_here
-GEMINI_MODEL=gemini-3.5-flash-lite
-LLM_TIMEOUT_SECONDS=20
+### 1. Clone and configure environment
+
+```bash
+git clone https://github.com/frag2win/EXPOPS.git
+cd EXPOPS
+cp .env.example .env
 ```
 
-The provider uses Google's `google-genai` SDK and Gemini native JSON Schema
-output with model `gemini-3.5-flash-lite` by default. `POST
-/api/v1/experiments/draft` sends the submitted natural-language request,
-constraints, and optional structured specification to Google. Do not include
-secrets or personal data in prompts. A missing key returns a safe error; the
-service does not silently fall back. Mocked development and automated tests do
-not make live Gemini API calls.
+Edit `.env` with your local PostgreSQL, Flagsmith, and Gemini credentials (never commit `.env`).
 
-One synthetic live acceptance request completed the drafting and deterministic
-planning pipeline with HTTP 200 on 2026-11-27. This verifies that request path
-and configured model for that smoke only; unsupported ambiguity paths were
-verified offline, and whether alias normalization was needed in the live
-response is unknown. See the AI-assisted specification document for details.
+### 2. Initialize PostgreSQL and run migrations
 
-From the repository root, start the application with the platform-specific
-command. On Windows PowerShell, use the single-process launcher so Psycopg's
-async connections run on a per-run `SelectorEventLoop`:
+Create a PostgreSQL database (for example `experimentops`) and role matching your `DATABASE_URL`, then run Alembic migrations from `backend/`:
+
+```bash
+cd backend
+python -m alembic -c alembic.ini upgrade head
+```
+
+### 3. Install backend dependencies & start the API
+
+**Windows (PowerShell):**
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -e "backend[dev]"
-python backend/run_windows.py
+
+cd backend
+$env:LOCAL_OWNER_SUBJECT = "local-dev-operator"
+python run_windows.py --host 127.0.0.1 --port 8000
 ```
 
-The Windows launcher intentionally runs without reload or multiple workers;
-the Windows Selector loop does not support asyncio subprocesses. On Linux or
-macOS, use Uvicorn's standard loop and development reload:
+> `run_windows.py` binds strictly to loopback and uses Psycopg's `SelectorEventLoop` on Windows.
+
+**Linux / macOS:**
 
 ```bash
-python -m uvicorn app.main:app --host 127.0.0.1 --reload --app-dir backend
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -e "backend[dev]"
+
+LOCAL_OWNER_SUBJECT=local-dev-operator python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload --app-dir backend
 ```
 
-Open `http://127.0.0.1:8000/docs` for the generated API docs. Available
-routes:
+### 4. Install frontend dependencies & start Vite
 
-- `GET /health`
-- `GET /health/database`
-- `GET /api/v1/connections/flagsmith/status`
-- `GET /api/v1/flagsmith/projects`
-- `GET /api/v1/flagsmith/projects/{project_id}/environments`
-- `GET /api/v1/flagsmith/environments/{environment_id}`
-- `GET /api/v1/flagsmith/environments/{environment_id}/flags`
-- `GET /api/v1/flagsmith/projects/{project_id}/flags/{feature_id}`
-- `GET /api/v1/experiments/health`
-- `POST /api/v1/experiments/validate`
-- `POST /api/v1/experiments/plan`
-- `POST /api/v1/experiments/plans`
-- `POST /api/v1/experiments/plans/{plan_id}/versions`
-- `GET /api/v1/experiments/plans?page=1&page_size=20`
-- `GET /api/v1/experiments/plans/{plan_id}`
-- `GET /api/v1/experiments/plans/{plan_id}/versions?page=1&page_size=20`
-- `GET /api/v1/experiments/plans/{plan_id}/versions/{version_number}`
-- `POST /api/v1/experiments/plans/{plan_id}/versions/{version_number}/approve`
-- `POST /api/v1/experiments/plans/{plan_id}/versions/{version_number}/reject`
-- `GET /api/v1/experiments/plans/{plan_id}/decisions?page=1&page_size=20`
-- `GET /api/v1/experiments/plans/{plan_id}/decisions/{decision_id}`
-- `POST /api/v1/experiments/draft`
-- `POST /api/v1/experiments/drafts`
+In a second terminal from the repository root:
 
-Example review requests:
-
-```text
-GET /api/v1/experiments/plans?page=1&page_size=20
-GET /api/v1/experiments/plans/PLAN_UUID
-GET /api/v1/experiments/plans/PLAN_UUID/versions?page=1&page_size=20
-GET /api/v1/experiments/plans/PLAN_UUID/versions/1
-POST /api/v1/experiments/plans/PLAN_UUID/versions/1/approve
-POST /api/v1/experiments/plans/PLAN_UUID/versions/1/reject
-GET /api/v1/experiments/plans/PLAN_UUID/decisions?page=1&page_size=20
+```bash
+cd frontend
+npm install
+npm run dev
 ```
 
-Decision requests require an `Idempotency-Key` header. The approval body may
-be omitted or empty; the rejection body must include a nonblank reason.
-Neither request accepts an owner or actor field.
+### 5. Local URLs
 
-The list response contains compact current-version metadata and verifies each
-listed current snapshot; it does not fetch historical snapshots. Detail and
-exact-version responses include the specification, plan, validation,
-provenance, blocking reasons, missing information, and verified integrity
-status. Version history is ordered by descending version number and verifies
-each returned snapshot. read endpoints derive ownership from the required `LOCAL_OWNER_SUBJECT`;
-`owner_subject` query overrides are rejected, body fields are forbidden by
-request schemas, and identity headers are ignored.
+- **Frontend Dashboard:** <http://127.0.0.1:5173>
+- **Backend API & OpenAPI Docs:** <http://127.0.0.1:8000/docs>
 
-Environment identifiers returned by ExperimentOps are Flagsmith UUIDs;
-the upstream environment API key is never returned. The `/flags` endpoint
-resolves the environment's project and returns that project's feature
-catalog. It does not return identity overrides or evaluated values.
+---
 
-Run mocked tests with `python -m pytest -q backend/tests`. The optional
-read-only live check is skipped by default. To enable it, set
-`FLAGSMITH_INTEGRATION=1` and `FLAGSMITH_API_KEY` in the environment, then
-run `python -m pytest -q backend/tests/integration`.
+## Configuration
 
-See [Experiment planning and validation](docs/13-EXPERIMENT-PLANNING-AND-VALIDATION.md)
-for request fields, validation rules, readiness states and current limitations.
-See [AI-assisted specification drafting](docs/14-AI-ASSISTED-SPECIFICATION.md)
-for provider configuration, provenance, request limits, and safety boundaries.
+All secrets are loaded server-side via `Settings` in [backend/app/core/config.py](backend/app/core/config.py) and are never returned to the browser.
 
-## Official references
+| Variable | Required | Default / Placeholder | Purpose |
+| --- | --- | --- | --- |
+| `DATABASE_URL` | For persistence | `postgresql+psycopg://<user>:<password>@127.0.0.1:5432/experimentops` | Async SQLAlchemy + Psycopg 3 connection string |
+| `LOCAL_OWNER_SUBJECT` | For persisted/decision/execution routes | `local-development` | Server-side local principal label (cannot be overridden by client headers/body) |
+| `FLAGSMITH_API_URL` | No | `https://api.flagsmith.com` | Flagsmith Management API base URL |
+| `FLAGSMITH_API_KEY` | For Flagsmith reads | `your_flagsmith_api_key_here` | Server-side Flagsmith Management API read token |
+| `FLAGSMITH_WRITE_API_KEY` | No | *(falls back to `FLAGSMITH_API_KEY`)* | Optional separate Flagsmith Management API write token; falls back to `FLAGSMITH_API_KEY` when unset |
+| `FLAGSMITH_TIMEOUT_SECONDS` | No | `10` | HTTP timeout for Flagsmith calls (`0 < t <= 120`) |
+| `GEMINI_API_KEY` | For AI drafting | `your_gemini_api_key_here` | Google Gemini API key; leave unset for mocked development |
+| `GEMINI_MODEL` | No | `gemini-3.5-flash-lite` | Gemini model ID used by `GeminiProvider` |
+| `LLM_TIMEOUT_SECONDS` | No | `20` | Timeout for Gemini generation calls |
+| `APP_ENV` | No | `development` | Application environment label |
+| `LOG_LEVEL` | No | `INFO` | Structured backend log level |
 
--   [Flagsmith: Set up an experiment with a coding
-    agent](https://docs.flagsmith.com/experimentation/set-up-with-a-coding-agent)
--   [Flagsmith: Run an
-    experiment](https://docs.flagsmith.com/experimentation/run-an-experiment)
--   [Flagsmith: Connect a
-    warehouse](https://docs.flagsmith.com/experimentation/connect-a-warehouse)
--   [Flagsmith: Management
-    API](https://docs.flagsmith.com/integrating-with-flagsmith/flagsmith-api-overview/management-api)
--   [Flagsmith CLI](https://github.com/Flagsmith/flagsmith-cli)
--   [Flagsmith MCP server](https://github.com/Flagsmith/flagsmith-mcp)
+---
 
-See `docs/06-FLAGSMITH-INTEGRATION.md` for implementation caveats.
-Verify current API schemas against the live API explorer before coding;
-API versions and beta capabilities can change.
+## Testing
+
+### Backend Unit Tests (Mocked Providers & In-Memory/Unit Checks)
+
+```bash
+cd backend
+python -m pytest --ignore=tests/integration
+```
+
+### Optional Integration Tests (PostgreSQL & Live Flagsmith Read-Only)
+
+Integration tests under `backend/tests/integration/` require explicit environment opt-in (for example, `FLAGSMITH_INTEGRATION=1` for read-only Flagsmith checks and a dedicated PostgreSQL test database):
+
+```bash
+cd backend
+python -m pytest tests/integration
+```
+
+### Frontend Typecheck, Lint, and Production Build
+
+```bash
+cd frontend
+npm run typecheck
+npm run lint
+npm run build
+```
+
+---
+
+## Security and Governance
+
+- **Server-side secret handling:** Flagsmith tokens, Gemini keys, and `DATABASE_URL` remain in backend memory only and are never exposed in API responses, error messages, or the frontend bundle.
+- **Owner isolation:** `LOCAL_OWNER_SUBJECT` is resolved server-side via a FastAPI dependency; client query parameters, headers, or JSON bodies cannot spoof or override ownership.
+- **Immutable snapshots & audit rows:** PostgreSQL triggers block `UPDATE` and `DELETE` on persisted plan versions, decisions, and audit records; every read recomputes and verifies the canonical SHA-256 `content_hash`.
+- **Approval revalidation:** `POST .../approve` reruns live Flagsmith validation against the stored specification and rejects incomplete or `UNKNOWN` readiness states with HTTP `422`.
+- **Idempotency:** Decision and execution endpoints require an `Idempotency-Key` header; conflicting key reuse returns HTTP `409`.
+- **Separation of concerns:** Drafting never persists unless `/drafts` is called; persistence never approves; approval never executes; execution requires an exact `decision_id` and `content_hash`.
+- **Fail-closed `UNKNOWN` handling:** Missing warehouse integrations, SDK evidence, or Flagsmith options remain `UNKNOWN` and block approval rather than being guessed.
+
+---
+
+## Current Limitations
+
+- **Warehouse readiness is `UNKNOWN`:** Without a verified warehouse/analytics integration, deterministic validation keeps warehouse readiness `UNKNOWN`, which blocks `READY_FOR_REVIEW` and live approval.
+- **Missing metrics & instrumentation block readiness:** Plans drafted from natural language alone remain `NEEDS_INPUT` until explicit event names, aggregations, directions, and instrumentation evidence are provided.
+- **Scoped Flagsmith writes only:** Controlled execution (`M5.2`/`M5.3`) only creates or updates allowlisted Flagsmith **multivariate options** with read-after-write verification. Launching a complete Flagsmith experiment or creating analytics metrics is not implemented.
+- **No global execution-list endpoint:** The backend persists execution and audit records on `POST .../execute`, but does not yet expose a global `GET /executions` listing endpoint (the Executions and Audit UI pages explicitly surface this limitation).
+- **No automatic approval or execution:** Every state transition requires explicit human action.
+
+---
+
+## Demo Walkthrough
+
+With both servers running, open <http://127.0.0.1:5173> (recommended `1920 × 1080` maximized browser at `100%` zoom) and follow this sequence:
+
+1. **Overview (`/`):** Live API/DB health and persisted plan count; unimplemented aggregate metrics honestly display `Unavailable`.
+2. **Projects (`/projects`):** Select a Flagsmith project (e.g., `ExperimentOps Demo`), `Development` environment, and inspect real features (e.g., `expops_m53_sandbox_probe` `MULTIVARIATE` options).
+3. **Builder (`/builder`):** Select the project, environment, and feature; enter an experiment objective and click **Preview Draft (`POST /draft`)** to see Gemini's structured draft + deterministic `NEEDS_INPUT` / `Warehouse: UNKNOWN` validation without persisting.
+4. **Plans (`/plans`):** Inspect a persisted plan version, verified SHA-256 `content_hash`, exact snapshot JSON, and version history.
+5. **Approvals (`/approvals`):** Observe `NEEDS_INPUT`, `Warehouse readiness remains UNKNOWN`, the missing-information chips, disabled **Approve Version** button, and required rejection reason.
+6. **Executions (`/executions`):** Observe `NOT APPROVED`, disabled **Execute** button, and the explicit notice regarding the missing global execution-list endpoint.
+7. **Audit Logs (`/audit`):** Inspect per-plan decision audit history, clearly separated from inline execution audit records.
+
+---
+
+## Roadmap
+
+- **Implemented:** Read-only Flagsmith discovery (`M1`), deterministic planning & validation (`M2`), Gemini structured drafting with provenance (`M3`), immutable versioned persistence, review, local principal & human decisions (`M4`), controlled multivariate-option execution with read-after-write verification (`M5`), and the 8-route React operator dashboard (`F1–F2`).
+- **In Progress:** Dedicated `GET` endpoints for global execution history and execution audit trails; expanded frontend unit/end-to-end test coverage.
+- **Planned:** Verified warehouse/analytics readiness adapters, full Flagsmith experiment launch orchestration, and multi-user authentication.
+
+---
+
+## Contributing and License
+
+### Contributing
+
+1. Fork or branch from `main`.
+2. Keep backend changes covered by `pytest` (`python -m pytest --ignore=tests/integration`) and frontend changes passing `npm run typecheck`, `npm run lint`, and `npm run build`.
+3. Never commit `.env` files, API keys, or unverified claims about external integrations.
+
+### License
+
+Licensed under the **MIT License**. See [LICENSE](LICENSE) for details.
