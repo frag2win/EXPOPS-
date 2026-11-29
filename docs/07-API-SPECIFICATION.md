@@ -1,13 +1,18 @@
 # 07 --- Internal API Specification
 
 **Version:** 0.1\
-**Status:** Milestones 1–3 routes implemented; remaining proposals are future work
+**Status:** Milestones 1–4.5 routes implemented (read-only Flagsmith discovery, deterministic planning, AI drafting, plan persistence, review/version history, and approval/rejection with audit); execution and result endpoints remain unimplemented
 
-> **Implemented routes (2026-11-25):** `GET /api/v1/experiments/health`,
-> `POST /api/v1/experiments/validate`, and `POST /api/v1/experiments/plan`
-> are available. See `docs/13-EXPERIMENT-PLANNING-AND-VALIDATION.md` for
-> request and response schemas. This milestone implements no write, approval,
-> persistence, or execution endpoint.
+> **Implemented routes (M1–M4.5):** Read-only Flagsmith discovery routes,
+> deterministic planning routes (`GET /api/v1/experiments/health`,
+> `POST /api/v1/experiments/validate`, `POST /api/v1/experiments/plan`),
+> AI drafting (`POST /api/v1/experiments/draft`, `POST /api/v1/experiments/drafts`),
+> persistent plan/review routes (`/api/v1/experiments/plans`,
+> `/api/v1/experiments/plans/{plan_id}`, `/api/v1/experiments/plans/{plan_id}/versions`),
+> and approval/rejection/audit routes
+> (`/api/v1/experiments/plans/{plan_id}/versions/{version_number}/approve`,
+> `/reject`, `/decisions`) are implemented. No Flagsmith write or
+> execution endpoint is implemented.
 
 > **Milestone 3 addition (2026-11-27):** `POST /api/v1/experiments/draft`
 > optionally converts text to a provenance-aware structured draft and invokes
@@ -86,8 +91,10 @@ does not approve or execute the plan.
 
 See the dedicated document for the full request and response contract.
 
-> **Proposal only:** The `/plans`, approval, execution, and result endpoints
-> below are target API designs; they are not implemented routes.
+> **Implementation status:** Plan persistence and approval/rejection routes
+> are implemented under `/api/v1/experiments`. The examples below are historical
+> target designs, not the current request/response contract. Execution and
+> result endpoints remain unimplemented.
 
 ### `POST /plans`
 

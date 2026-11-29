@@ -1,6 +1,6 @@
 # Experiment Planning and Deterministic Validation
 
-**Status:** Implemented, ephemeral planning only
+**Status:** Implemented (deterministic planning core; persistence and approval added in M4.2–M4.5)
 **Verification date:** 2026-11-25
 
 ## Scope and architecture
@@ -10,7 +10,9 @@ a reviewable plan plus a deterministic validation report. It consists of
 Pydantic v2 models (`app/domain/experiments/models.py`), a pure rules engine
 (`validator.py`), a read-only Flagsmith prerequisite inspector and orchestration
 service (`app/services/experiment_planning.py`), and routes in
-`app/api/experiment_routes.py`. Plans are not persisted. No LLM is involved.
+`app/api/experiment_routes.py`. The `/validate` and `/plan` routes themselves
+are ephemeral and involve no LLM; PostgreSQL plan persistence, version
+history, and human approval/rejection were added separately in M4.2–M4.5.
 This document describes the deterministic Milestone 2 contract; the separate
 Milestone 3 drafting endpoint is documented in
 [`14-AI-ASSISTED-SPECIFICATION.md`](14-AI-ASSISTED-SPECIFICATION.md).
@@ -104,8 +106,10 @@ read-only prerequisite inspection.
 
 Accepts the same specification and returns `{plan, validation,
 execution_enabled: false}`. Proposed steps are explicitly
-`proposed_not_executed` and require future approval. No plan ID, persistence,
-approval or write route is implemented.
+`proposed_not_executed` and require future approval. The `/plan` route itself
+does not persist a plan ID or execute Flagsmith writes (see
+`docs/07-API-SPECIFICATION.md` for the separate M4.2–M4.5 persistence and
+approval endpoints).
 
 Well-formed but incomplete/invalid domain input returns HTTP 200 with the
 report's readiness and check details. Malformed types or forbidden fields
@@ -121,8 +125,27 @@ returned.
 - SDK instrumentation is operator-declared only and is never asserted from
   source inspection.
 - The deterministic planning engine itself has no LLM dependency. Milestone 3
-  adds a separate optional draft route. There is no frontend, persistence,
-  approval workflow, feature/metric/experiment creation, start/stop, results,
-  or Flagsmith write operation.
+  adds a separate optional draft route. There is no frontend,
+  feature/metric/experiment creation, start/stop, results, or Flagsmith write
+  operation (plan persistence and approval/rejection are implemented separately
+  in M4.2–M4.5).
 - A `READY_FOR_REVIEW` response is a planning result only and is not an
   executed experiment or evidence of real traffic.
+
+## M4.6-B request limits
+
+The application counts actual streamed request bytes before FastAPI parses
+JSON. It does not use `Content-Length` as the enforcement mechanism.
+
+| JSON POST route class | Maximum body | Rationale |
+| --- | ---: | --- |
+| `/api/v1/experiments/draft` and `/api/v1/experiments/drafts` | 32 KiB | Preserves the established drafting policy. |
+| `/api/v1/experiments/validate`, `/plan`, `/plans`, and `/plans/{plan_id}/versions` | 512 KiB | Accommodates a maximum bounded specification with worst-case JSON string escaping and serialization overhead, while retaining a total wire-size cap. |
+| `/api/v1/experiments/plans/{plan_id}/versions/{version_number}/approve` and `/reject` | 16 KiB | Approval accepts an empty body; the limit accommodates a 2,000-character rejection reason with worst-case JSON escaping. |
+
+Oversized requests receive a sanitized HTTP 413 response. The current API
+registers no JSON PUT or PATCH routes. Request limits do not apply to read-only
+GET routes, which have no JSON request-body contract.
+
+These are total wire-byte limits, independent of individual field limits.
+The draft routes retain their established 32 KiB total cap.

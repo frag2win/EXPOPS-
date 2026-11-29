@@ -328,3 +328,19 @@ operation has been verified, so warehouse status is `UNKNOWN`. SDK/event
 instrumentation is not inspected by this service; any submitted declaration is
 operator evidence and remains labelled unverified. The full planner contract
 and current behavior are in `docs/13-EXPERIMENT-PLANNING-AND-VALIDATION.md`.
+
+## Flagsmith pagination safeguards
+
+The read client follows only same-origin links under `/api/v1/`. It rejects
+links containing credentials, fragments, invalid ports, unsafe paths, or
+another origin before making a request. Pagination also stops on a repeated
+link, after 100 pages, after 10,000 accumulated results, or when the overall
+30-second pagination budget expires. Each pagination response is streamed and
+limited to 8 MiB before JSON parsing; the byte count is based on received
+content, not `Content-Length`. Pagination requests ask for identity encoding
+and reject any compressed response before reading it, preventing automatic
+decompression from allocating beyond the response-byte limit. Encoded dot
+segments, encoded separators, backslashes, malformed escapes and
+repeated-encoding traversal are rejected. These failures use sanitized
+integration errors and do not include the API key, response body or untrusted
+link.

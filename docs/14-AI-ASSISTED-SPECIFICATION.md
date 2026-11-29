@@ -19,10 +19,34 @@ candidate specification; it does not approve, persist, or execute an experiment.
 `request` is required (1–8,000 characters), `constraints` is optional (up to
 20 entries, each up to 500 characters), and either structured specification
 overlay may be omitted. Unknown fields are rejected. The HTTP body is limited
-to 32 KiB. `provided_specification` carries user-supplied fields;
+to 32 KiB on both `/api/v1/experiments/draft` and
+`/api/v1/experiments/drafts`. The limit counts received body bytes rather than
+trusting `Content-Length`, so chunked and misleading-length requests are also
+bounded. Oversized requests receive a sanitized HTTP 413 response.
+`provided_specification` carries user-supplied fields;
 `confirmed_specification` carries explicit confirmations from the user. When
 the two contain different values, the confirmed value is used and a conflict
 plus a clarification question is returned.
+
+New API inputs use a resource-bounded specification model; immutable stored
+snapshots use the semantic specification model so limits added later do not
+invalidate historical content or its hash. Approval still re-runs deterministic
+validation against the stored version.
+
+Structured specifications are bounded consistently across both draft routes
+and other structured planning inputs:
+at most 20 variants, 20 total primary/secondary metrics, and 20 event
+references across each specification. When both overlays are supplied, their
+combined variants, metrics, and event references are also capped at 20.
+Experiment names are limited to 200 characters, hypotheses to 2,000,
+descriptions to 4,000, identifiers and event names to 255, metric names to
+200, and other nested text/value strings to 1,000 characters. Instrumentation
+evidence is limited to 4,000 characters. Numeric allocations are limited to
+32 digits and 24 decimal places, and variant floating-point values must be
+finite. Integer variant values must be within ±999,999,999,999,999 (15
+decimal digits); booleans remain distinct Boolean values. Validation errors
+identify the affected field and constraint category without echoing submitted
+values.
 
 The response includes:
 
