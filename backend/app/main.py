@@ -9,6 +9,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.api.dependencies import build_flagsmith_write_adapter
 from app.api.routes import router
 from app.api.experiment_routes import router as experiment_router
 from app.core.request_limits import RequestBodySizeLimitMiddleware
@@ -72,6 +73,7 @@ def create_app(settings: Settings | None = None, adapter: FlagsmithAdapter | Non
     application.state.flagsmith_adapter = adapter or FlagsmithAdapter(
         FlagsmithClient(config.flagsmith_api_url, api_key, config.flagsmith_timeout_seconds)
     )
+    application.state.flagsmith_write_adapter = build_flagsmith_write_adapter(config)
 
     @application.middleware("http")
     async def request_id_middleware(request: Request, call_next):

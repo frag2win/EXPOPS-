@@ -18,7 +18,7 @@ _EXACT_BODY_LIMITS = {
 }
 _PLAN_VERSION_PATH = re.compile(r"/api/v1/experiments/plans/[^/]+/versions")
 _DECISION_PATH = re.compile(
-    r"/api/v1/experiments/plans/[^/]+/versions/[0-9]+/(?:approve|reject)"
+    r"/api/v1/experiments/plans/[^/]+/versions/[0-9]+/(?:approve|reject|execute)"
 )
 _BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
 

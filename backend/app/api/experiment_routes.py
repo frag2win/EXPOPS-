@@ -5,7 +5,13 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from pydantic import ValidationError
 
-from app.api.dependencies import get_current_principal, get_flagsmith_adapter
+from app.api.dependencies import (
+    get_current_principal,
+    get_flagsmith_adapter,
+    get_flagsmith_write_adapter,
+)
+from app.integrations.flagsmith.exceptions import FlagsmithConfigurationError, FlagsmithError
+from app.integrations.flagsmith.write_adapter import FlagsmithWriteAdapter
 from app.db.runtime import session_scope, transaction_scope
 from app.domain.identity import Principal
 from app.domain.experiments.models import (
@@ -35,6 +41,22 @@ from app.domain.experiments.decision_models import (
     ExperimentPlanDecisionResponse,
     RejectionRequest,
     RevalidationOutcome,
+)
+from app.domain.experiments.execution_models import (
+    ExecutePlanRequest,
+    ExperimentPlanExecutionResponse,
+)
+from app.persistence.experiment_executions import (
+    ExecutionApprovalRequiredError,
+    ExecutionConflictError,
+    ExecutionIdempotencyConflictError,
+    ExecutionPlanNotFoundError,
+    ExecutionVersionNotFoundError,
+    StalePlanVersionError as ExecutionStalePlanVersionError,
+)
+from app.services.experiment_execution import (
+    ExperimentExecutionService,
+    UnsupportedExecutionOperationError,
 )
 from app.persistence.experiment_plans import (
     PlanIntegrityError,
@@ -718,3 +740,100 @@ async def draft_experiment(
 ) -> ExperimentDraftResponse:
     agent = ExperimentSpecificationAgent(provider, ExperimentPlanningService(adapter))
     return await agent.draft(payload)
+
+
+@router.post(
+    "/plans/{plan_id}/versions/{version_number}/execute",
+    response_model=ExperimentPlanExecutionResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def execute_experiment_plan_version(
+    plan_id: str,
+    version_number: int,
+    payload: ExecutePlanRequest,
+    request: Request,
+    response: Response,
+    idempotency_key: str = Header(alias="Idempotency-Key"),
+    principal: Principal = Depends(get_current_principal),
+    read_adapter: FlagsmithAdapter = Depends(get_flagsmith_adapter),
+    write_adapter: FlagsmithWriteAdapter = Depends(get_flagsmith_write_adapter),
+) -> ExperimentPlanExecutionResponse:
+    runtime = request.app.state.database_runtime
+    if runtime is None:
+        raise HTTPException(status_code=503, detail="Plan execution persistence is not configured.")
+    try:
+        parsed_id = UUID(plan_id)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Experiment plan was not found.") from None
+    if version_number < 1:
+        raise HTTPException(status_code=404, detail="Experiment plan version was not found.")
+    key = _validated_idempotency_key(idempotency_key)
+    service = ExperimentExecutionService(
+        runtime.session_factory,
+        read_adapter,
+        write_adapter,
+    )
+    try:
+        execution, was_idempotent = await service.execute(
+            principal=principal,
+            plan_id=parsed_id,
+            plan_version=version_number,
+            decision_id=payload.decision_id,
+            content_hash=payload.content_hash,
+            idempotency_key=key,
+        )
+    except FlagsmithConfigurationError:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "FLAGSMITH_WRITE_NOT_CONFIGURED",
+                "message": "Flagsmith write credentials are not configured.",
+            },
+        ) from None
+    except (ExecutionPlanNotFoundError, ExecutionVersionNotFoundError):
+        raise HTTPException(status_code=404, detail="Experiment plan was not found.") from None
+    except ExecutionApprovalRequiredError:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "EXECUTION_APPROVAL_REQUIRED",
+                "message": "Execution requires an exact APPROVED decision and matching content hash.",
+            },
+        ) from None
+    except UnsupportedExecutionOperationError as error:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "UNSUPPORTED_EXECUTION_OPERATION",
+                "message": str(error),
+            },
+        ) from None
+    except ExecutionStalePlanVersionError:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "STALE_PLAN_VERSION",
+                "message": "Only the current approved plan version can be executed.",
+            },
+        ) from None
+    except ExecutionIdempotencyConflictError:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "IDEMPOTENCY_KEY_CONFLICT",
+                "message": "The idempotency key was already used for a different execution request.",
+            },
+        ) from None
+    except ExecutionConflictError:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "EXECUTION_ALREADY_EXISTS",
+                "message": "An execution record already exists for this plan version.",
+            },
+        ) from None
+
+    response.status_code = (
+        status.HTTP_200_OK if was_idempotent else status.HTTP_201_CREATED
+    )
+    return execution
